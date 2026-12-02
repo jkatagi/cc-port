@@ -537,10 +537,8 @@ fn validate_slots(slots: &Slots) -> Result<()> {
     let valid = |s: &str| {
         !s.is_empty()
             && s.len() <= 128
-            && s.bytes().all(|b| {
-                b.is_ascii_alphanumeric()
-                    || [b'@', b'/', b':', b'.', b'_', b'-', b'[', b']'].contains(&b)
-            })
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"@/:._-[]".contains(&b))
     };
     if slots.main == "inherit"
         || slots.small == "inherit"
