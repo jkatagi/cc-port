@@ -115,6 +115,35 @@ expect_failure 'must not be group- or world-writable' "$installer" --release --i
 [[ ! -e "$unsafe_parent/new" ]] || fail 'An unsafe ancestor caused destination directories to be created.'
 chmod 0700 "$unsafe_parent"
 
+# New destinations created under umask 0002 must succeed with non-group-writable modes.
+(
+  umask 0002
+  "$installer" --release --install-dir "$work_dir/umask0002/nested/bin" >/dev/null
+)
+[[ "$("$work_dir/umask0002/nested/bin/ccport")" == 'ccport fixture' ]] || fail 'Install under umask 0002 failed.'
+if [[ "$(uname -s)" == Darwin ]]; then
+  created_mode="$(stat -f '%Lp' "$work_dir/umask0002/nested/bin")"
+else
+  created_mode="$(stat -c '%a' "$work_dir/umask0002/nested/bin")"
+fi
+(( (8#$created_mode & 0022) == 0 )) || fail "Created destination mode is too permissive: $created_mode"
+
+# Mode 0775 is accepted only when the effective group is a private single-user group.
+group_dir="$work_dir/group-writable"
+mkdir "$group_dir"
+chmod 0775 "$group_dir"
+if [[ "$(id -un)" == "$(id -gn)" ]] && command -v getent >/dev/null 2>&1 \
+  && [[ -r /etc/passwd ]] \
+  && entry="$(getent group "$(id -g)" 2>/dev/null)" \
+  && { members="${entry##*:}"; [[ -z "$members" || "$members" == "$(id -un)" ]]; } \
+  && awk -F: -v g="$(id -g)" -v u="$(id -un)" '$4 == g && $1 != u { found = 1 } END { exit found + 0 }' /etc/passwd; then
+  "$installer" --release --install-dir "$group_dir" >/dev/null
+  [[ "$("$group_dir/ccport")" == 'ccport fixture' ]] || fail 'User Private Group 0775 install failed.'
+else
+  expect_failure 'must not be group- or world-writable' "$installer" --release --install-dir "$group_dir"
+fi
+chmod 0700 "$group_dir"
+
 # Reject symlinks and non-regular files at the destination, its ancestors, and ccport itself.
 ln -s "$custom" "$work_dir/linked-dir"
 expect_failure 'must be real directories' "$installer" --release --install-dir "$work_dir/linked-dir/"

@@ -46,8 +46,40 @@ normalize_destination() {
   printf '%s\n' "$normalized"
 }
 
+is_user_private_group() {
+  local dir_gid="$1" primary_gid user_name group_name entry members
+  primary_gid="$(id -g)"
+  [[ "$dir_gid" == "$primary_gid" ]] || return 1
+  user_name="$(id -un)"
+  group_name="$(id -gn)"
+  [[ -n "$user_name" && "$user_name" == "$group_name" ]] || return 1
+  if command -v getent >/dev/null 2>&1; then
+    entry="$(getent group "$dir_gid" 2>/dev/null)" || return 1
+  elif [[ -r /etc/group ]]; then
+    entry="$(awk -F: -v g="$dir_gid" '$3 == g { print; exit }' /etc/group)"
+    [[ -n "$entry" ]] || return 1
+  else
+    return 1
+  fi
+  members="${entry##*:}"
+  if [[ -n "$members" && "$members" != "$user_name" ]]; then
+    return 1
+  fi
+  [[ -r /etc/passwd ]] || return 1
+  awk -F: -v g="$dir_gid" -v u="$user_name" '$4 == g && $1 != u { found = 1 } END { exit found + 0 }' /etc/passwd || return 1
+}
+
+dir_mode_is_safe() {
+  local permissions="$1" dir_gid="$2"
+  (( (permissions & 0002) == 0 )) || return 1
+  if (( (permissions & 0020) == 0 )); then
+    return 0
+  fi
+  is_user_private_group "$dir_gid"
+}
+
 check_destination() {
-  local parent="$1" target="$1/ccport" uid owner mode permissions sticky
+  local parent="$1" target="$1/ccport" uid owner group mode permissions sticky
   uid="$(id -u)"
   while [[ -n "$parent" ]]; do
     if [[ -L "$parent" || ( -e "$parent" && ! -d "$parent" ) ]]; then
@@ -56,20 +88,22 @@ check_destination() {
     if [[ -d "$parent" ]]; then
       if [[ "$(uname -s)" == Darwin ]]; then
         owner="$(stat -f '%u' "$parent")"
+        group="$(stat -f '%g' "$parent")"
         mode="$(stat -f '%Lp' "$parent")"
       else
         owner="$(stat -c '%u' "$parent")"
+        group="$(stat -c '%g' "$parent")"
         mode="$(stat -c '%a' "$parent")"
       fi
       permissions=$((8#$mode))
       sticky=$((permissions & 01000))
       if [[ "$parent" == "$1" ]]; then
         [[ "$owner" == "$uid" ]] || fail "The destination must be owned by the effective user: $parent"
-        (( (permissions & 0022) == 0 )) || fail "The destination must not be group- or world-writable: $parent"
+        dir_mode_is_safe "$permissions" "$group" || fail "The destination must not be group- or world-writable: $parent (run 'chmod go-w \"$parent\"' or choose another --install-dir)"
       elif [[ "$owner" == 0 ]] && (( (permissions & 0022) == 0 || sticky != 0 )); then
         : # Trust root-owned, non-writable ancestors and sticky system temp directories.
       elif [[ "$owner" == "$uid" ]]; then
-        (( (permissions & 0022) == 0 )) || fail "An ancestor owned by the effective user must not be group- or world-writable: $parent"
+        dir_mode_is_safe "$permissions" "$group" || fail "An ancestor owned by the effective user must not be group- or world-writable: $parent (run 'chmod go-w \"$parent\"' or choose another --install-dir)"
       else
         fail "An ancestor must be owned by the effective user or be a trusted root directory: $parent"
       fi
@@ -123,7 +157,7 @@ verify_checksum() {
 install_binary() (
   local binary="$1" destination="$2" os="$3" staged=''
   check_destination "$destination"
-  mkdir -p -- "$destination"
+  (umask 0022 && mkdir -p -- "$destination")
   check_destination "$destination"
   cd -- "$destination"
   [[ "$(pwd -P)" == "$destination" ]] || fail 'The destination physical path does not match.'
