@@ -1,0 +1,47 @@
+schema_version = 1
+default_profile = 'codex'
+
+[credentials.codex-personal]
+provider = 'codex'
+source = 'auto'
+
+[credentials.zai-plan]
+provider = 'glm'
+source = 'auto'
+
+[credentials.claude-user]
+provider = 'claude'
+source = 'claude-cli'
+
+[profiles.codex]
+providers = ['codex']
+launch_mode = 'proxy'
+config_mode = 'isolated'
+credentials = { codex = 'codex-personal' }
+slots = { main = '@codex/default', subagent = 'inherit', small = '@codex/fast' }
+
+[profiles.glm]
+providers = ['glm']
+launch_mode = 'proxy'
+config_mode = 'isolated'
+credentials = { glm = 'zai-plan' }
+# Default to a model that supports high effort throughout a direct session.
+slots = { main = '@glm/main', subagent = '@glm/subagent', small = '@glm/subagent' }
+
+[profiles.mixed]
+providers = ['claude', 'codex', 'glm']
+launch_mode = 'proxy'
+config_mode = 'isolated'
+credentials = { claude = 'claude-user', codex = 'codex-personal', glm = 'zai-plan' }
+slots = { main = '@codex/default', subagent = 'inherit', small = '@codex/fast' }
+allow_cross_provider = true
+carry_portable_summary = false
+
+[sharing]
+settings = true
+skills = true
+agents = true
+hooks = false
+memory = false
+sessions = false
+agent_delegation_policy = false

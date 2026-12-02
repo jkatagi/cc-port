@@ -1,0 +1,23 @@
+[workspace]
+members = ["crates/ccport-proxy", "crates/ccport-cli"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/t3ta/cc-port"
+homepage = "https://github.com/t3ta/cc-port"
+description = "Unofficial launcher and local proxy for running Claude Code with Codex, GLM, and Claude profiles"
+
+[workspace.dependencies]
+clap = { version = "4.5", features = ["derive"] }
+dirs = "6"
+http = "1"
+secrecy = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+toml = "0.9"

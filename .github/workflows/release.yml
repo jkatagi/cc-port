@@ -1,0 +1,101 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag (vX.Y.Z)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Validate release tag
+        shell: bash
+        run: |
+          pattern='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          [[ "$RELEASE_TAG" =~ $pattern ]]
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'push' && github.sha || format('refs/tags/{0}', env.RELEASE_TAG) }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and package native binary
+        shell: bash
+        env:
+          RELEASE_TARGET: ${{ matrix.target }}
+          CARGO_TARGET_DIR: target
+        run: |
+          [[ "$(rustc --print host-tuple)" == "$RELEASE_TARGET" ]]
+          cargo build --release --locked -p ccport-cli
+          staging="$(mktemp -d)"
+          trap 'rm -rf -- "$staging"' EXIT
+          install -m 0755 target/release/ccport "$staging/ccport"
+          install -m 0644 LICENSE THIRD_PARTY_NOTICES.md "$staging/"
+          mkdir -p dist
+          tar -czf "dist/ccport-${RELEASE_TARGET}.tar.gz" -C "$staging" ccport LICENSE THIRD_PARTY_NOTICES.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ccport-${{ matrix.target }}
+          path: dist/ccport-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ccport-*
+          merge-multiple: true
+          path: dist
+      - name: Generate checksums and publish
+        shell: bash
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          assets=(
+            ccport-aarch64-apple-darwin.tar.gz
+            ccport-x86_64-apple-darwin.tar.gz
+            ccport-aarch64-unknown-linux-gnu.tar.gz
+            ccport-x86_64-unknown-linux-gnu.tar.gz
+          )
+          sha256sum "${assets[@]}" > SHA256SUMS
+          flags=(--verify-tag --generate-notes)
+          if [[ "${RELEASE_TAG%%+*}" == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" "${flags[@]}" -- "${assets[@]}" SHA256SUMS

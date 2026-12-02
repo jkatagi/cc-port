@@ -1,0 +1,24 @@
+.DS_Store
+*.log
+*.pid
+.env
+.env.*
+!.env.example
+
+# Claude Code と proxy の認証情報・実行時ファイルは配布しない。
+.claude/worktrees/
+.claude/settings.local.json
+auth.json
+.credentials.json
+/.claude.json
+/.claude/projects/
+/.claude/sessions/
+.codex/
+.config/cc-port/
+.config/claude-code-proxy/
+/.local/state/claude-code-proxy/
+/.local/state/cc-port/
+/.cache/cc-port/
+
+
+/target/

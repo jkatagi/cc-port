@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "source_revision": "compat-seed-dcdc14c",
+  "upstream_api": "https://api.z.ai/api/anthropic",
+  "verified_at": null,
+  "models": [
+    {"id":"glm-5.4","context":1000000,"input":null,"output":null,"compact":800000,"effort":["low","high","max"],"images":"unknown","documents":"unsupported","tools":"unknown","thinking":"unsupported","native_count_tokens":"unsupported"},
+    {"id":"glm-5.3","context":1000000,"input":null,"output":null,"compact":800000,"effort":["low","high","max"],"images":"unknown","documents":"unsupported","tools":"unknown","thinking":"unsupported","native_count_tokens":"unsupported"},
+    {"id":"glm-5.2","context":1000000,"input":null,"output":null,"compact":800000,"effort":["low","high","max"],"images":"unknown","documents":"unsupported","tools":"unknown","thinking":"unsupported","native_count_tokens":"unsupported"},
+    {"id":"glm-5.2-highspeed","context":1000000,"input":null,"output":null,"compact":800000,"effort":["low","high","max"],"images":"unknown","documents":"unsupported","tools":"unknown","thinking":"unsupported","native_count_tokens":"unsupported"},
+    {"id":"glm-4.7","context":204800,"input":null,"output":null,"compact":160000,"effort":[],"images":"unknown","documents":"unsupported","tools":"unknown","thinking":"unsupported","native_count_tokens":"unsupported"},
+    {"id":"glm-5-turbo","context":200000,"input":null,"output":null,"compact":160000,"effort":[],"images":"unknown","documents":"unsupported","tools":"unknown","thinking":"unsupported","native_count_tokens":"unsupported"}
+  ]
+}
