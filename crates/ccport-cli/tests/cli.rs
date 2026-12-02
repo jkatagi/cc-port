@@ -1839,8 +1839,7 @@ fn mixed_launch_accepts_env_and_saved_default_with_conservative_context() {
         r#"#!/bin/sh
 set -eu
 [ -z "${ANTHROPIC_AUTH_TOKEN-}${ANTHROPIC_API_KEY-}${CCPORT_GLM_API_KEY-}" ]
-[ "$CLAUDE_CODE_AUTO_COMPACT_WINDOW" -le "$CLAUDE_CODE_MAX_CONTEXT_TOKENS" ]
-[ "$CLAUDE_CODE_MAX_CONTEXT_TOKENS" -le 200000 ]
+[ -z "${CLAUDE_CODE_MAX_CONTEXT_TOKENS-}${CLAUDE_CODE_AUTO_COMPACT_WINDOW-}" ]
 [ "${CLAUDE_CONFIG_DIR##*/}" = mixed ]
 printf 'mixed fixture\n'
 for arg in "$@"; do
@@ -1987,8 +1986,8 @@ fn mixed_named_slots_reach_the_child_and_allow_only_catalog_models() {
 set -eu
 [ "$ANTHROPIC_MODEL" = 'glm:glm-5.4' ]
 [ "$ANTHROPIC_SMALL_FAST_MODEL" = 'glm:glm-5.3' ]
-[ -z "${CLAUDE_CODE_SUBAGENT_MODEL-}${CCPORT_DEFAULT_FABLE_MODEL-}" ]
-printf '%s\n' "$ANTHROPIC_DEFAULT_FABLE_MODEL" "$ANTHROPIC_DEFAULT_OPUS_MODEL" "$ANTHROPIC_DEFAULT_SONNET_MODEL" "$ANTHROPIC_DEFAULT_HAIKU_MODEL" "$CLAUDE_CODE_MAX_CONTEXT_TOKENS" "$CLAUDE_CODE_AUTO_COMPACT_WINDOW"
+[ -z "${CLAUDE_CODE_SUBAGENT_MODEL-}${CCPORT_DEFAULT_FABLE_MODEL-}${CLAUDE_CODE_MAX_CONTEXT_TOKENS-}${CLAUDE_CODE_AUTO_COMPACT_WINDOW-}" ]
+printf '%s\n' "$ANTHROPIC_DEFAULT_FABLE_MODEL" "$ANTHROPIC_DEFAULT_OPUS_MODEL" "$ANTHROPIC_DEFAULT_SONNET_MODEL" "$ANTHROPIC_DEFAULT_HAIKU_MODEL"
 "#);
     let command = |profile: &str| {
         let mut command = f.command();
@@ -2001,11 +2000,7 @@ printf '%s\n' "$ANTHROPIC_DEFAULT_FABLE_MODEL" "$ANTHROPIC_DEFAULT_OPUS_MODEL" "
         status(&out, 0);
         let output = String::from_utf8(out.stdout).unwrap();
         let fields: Vec<_> = output.lines().collect();
-        assert_eq!(fields[..4], expected);
-        let context: u32 = fields[4].parse().unwrap();
-        let compact: u32 = fields[5].parse().unwrap();
-        assert!(context <= 200_000);
-        assert!(compact > 0 && compact <= context);
+        assert_eq!(fields, expected);
     };
     check_output(
         command("mixed").output().unwrap(),

@@ -144,38 +144,25 @@ pub(crate) fn resolve(
         compact = Some(compact.map_or(recommended, |prior: u32| prior.min(recommended)));
     }
     if unknown_window {
-        if policy.mode == ccport_proxy::RoutingMode::Mixed {
-            // Apply conservative bounds when a model’s exact limit is unpublished.
-            // The bound is not a guarantee; the proxy performs preflight checks per destination.
-            const MIXED_UNKNOWN_CONTEXT: u32 = 128_000;
-            const MIXED_UNKNOWN_COMPACT: u32 = 100_000;
-            context = Some(context.map_or(MIXED_UNKNOWN_CONTEXT, |known| {
-                known.min(MIXED_UNKNOWN_CONTEXT)
-            }));
-            compact = Some(compact.map_or(MIXED_UNKNOWN_COMPACT, |known| {
-                known.min(MIXED_UNKNOWN_COMPACT)
-            }));
-        } else {
-            context = None;
-            compact = None;
-        }
+        // Do not fabricate a narrow window (e.g. 128k/100k) when models such as Claude or
+        // OpenAI SIWC do not publish an exact context limit; let Claude Code manage the window
+        // unless the user sets an explicit override.
+        context = None;
+        compact = None;
     }
     if let Some(value) = options.context {
-        context = Some(
-            context
-                .filter(|known| value <= *known)
-                .map(|_| value)
-                .ok_or_else(invalid_window)?,
-        );
+        context = Some(match context {
+            Some(known) if value > known => return Err(invalid_window()),
+            _ => value,
+        });
         compact = compact.map(|known| known.min(value));
     }
     if let Some(value) = options.compact {
-        compact = Some(
-            compact
-                .filter(|known| value <= *known)
-                .map(|_| value)
-                .ok_or_else(invalid_window)?,
-        );
+        let bound = compact.or(context);
+        compact = Some(match bound {
+            Some(known) if value > known => return Err(invalid_window()),
+            _ => value,
+        });
     }
     let id = |entry: &ModelEntry| {
         if options.mode == crate::profile::LaunchMode::Direct {
@@ -299,5 +286,67 @@ mod tests {
         let plan = resolve(&policy, &catalog, &options, &args).unwrap();
         assert_eq!(plan.haiku, "glm:glm-5-turbo");
         assert_eq!((plan.context, plan.compact), (Some(90_000), Some(65_000)));
+    }
+
+    #[test]
+    fn mixed_with_unpublished_windows_does_not_inject_artificial_clamp() {
+        let root = tempfile::tempdir().unwrap();
+        let loaded = config::load(&root.path().join("config.toml")).unwrap();
+        let profile = loaded.config.get("mixed").unwrap();
+        let policy = profile.policy("mixed").unwrap();
+        let make_entry = |name: &str, max_context: Option<u32>| {
+            let id = PublicModelId::new(name).unwrap();
+            let provider = id.provider();
+            ModelEntry {
+                public_id: id,
+                provider,
+                upstream_id: name.split_once(':').map_or(name, |(_, id)| id).to_owned(),
+                credential_profile: policy.bindings[&provider].clone(),
+                availability: ModelAvailability::Ready,
+                lane: ModelLane::Native,
+                service_tier: None,
+                source: ModelSource::BuiltIn,
+                freshness: Freshness::BuiltIn,
+                visibility: ModelVisibility::Listed,
+                capabilities: ModelCapabilities {
+                    max_context_tokens: max_context.and_then(NonZeroU32::new),
+                    ..ModelCapabilities::default()
+                },
+            }
+        };
+        let catalog = CatalogSnapshot::new(
+            1,
+            vec![
+                make_entry("claude-opus-5-5", None),
+                make_entry("openai:gpt-6.2-sol", None),
+                make_entry("glm:glm-5.4", Some(200_000)),
+            ],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let mut options = ResolvedLaunch {
+            mode: LaunchMode::Proxy,
+            config_mode: ConfigMode::Isolated,
+            slots: crate::profile::Slots {
+                main: "claude-opus-5-5".into(),
+                small: "glm:glm-5.4".into(),
+                ..profile.slots().clone()
+            },
+            effort: None,
+            context: None,
+            compact: None,
+            share_sessions: None,
+        };
+        let args = argv::inspect(vec![], root.path(), false).unwrap();
+        let plan = resolve(&policy, &catalog, &options, &args).unwrap();
+        assert_eq!((plan.context, plan.compact), (None, None));
+
+        options.context = Some(256_000);
+        options.compact = Some(200_000);
+        let plan = resolve(&policy, &catalog, &options, &args).unwrap();
+        assert_eq!((plan.context, plan.compact), (Some(256_000), Some(200_000)));
+
+        options.compact = Some(300_000);
+        assert!(resolve(&policy, &catalog, &options, &args).is_err());
     }
 }
