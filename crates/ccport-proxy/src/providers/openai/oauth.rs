@@ -99,10 +99,29 @@ impl SiwcOAuth {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn login(
         &self,
         host_id: &str,
         registered_client: Option<&str>,
+        observer: Arc<dyn AuthObserver>,
+        cancel: ShutdownSignal,
+    ) -> Result<LoginGrant, ProxyError> {
+        self.login_with_options(
+            host_id,
+            registered_client,
+            &crate::SiwcLoginOptions::default(),
+            observer,
+            cancel,
+        )
+        .await
+    }
+
+    pub(crate) async fn login_with_options(
+        &self,
+        host_id: &str,
+        registered_client: Option<&str>,
+        options: &crate::SiwcLoginOptions,
         observer: Arc<dyn AuthObserver>,
         cancel: ShutdownSignal,
     ) -> Result<LoginGrant, ProxyError> {
@@ -114,13 +133,21 @@ impl SiwcOAuth {
                 "invalid_siwc_registration",
             ));
         }
-        let listener = tokio::select! { _ = cancel.cancelled() => return Err(ProxyError::AuthenticationCancelled), result = TcpListener::bind(SocketAddr::from(([127,0,0,1], 0))) => result.map_err(|_| ProxyError::ListenerFailure)?, };
-        let redirect_uri = format!(
-            "http://{}/auth/callback",
-            listener
-                .local_addr()
-                .map_err(|_| ProxyError::ListenerFailure)?
-        );
+        if options.callback_port == Some(0) {
+            return Err(ProxyError::InvalidConfiguration("invalid_callback_port"));
+        }
+        let bind_port = options.callback_port.unwrap_or(0);
+        let listener = tokio::select! {
+            _ = cancel.cancelled() => return Err(ProxyError::AuthenticationCancelled),
+            result = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], bind_port))) => {
+                result.map_err(|_| ProxyError::ListenerFailure)?
+            }
+        };
+        let bound_addr = listener
+            .local_addr()
+            .map_err(|_| ProxyError::ListenerFailure)?;
+        let bound_port = bound_addr.port();
+        let redirect_uri = format!("http://{bound_addr}/auth/callback");
         let verifier = random_token(32)?;
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
         let state = random_token(32)?;
@@ -149,16 +176,52 @@ impl SiwcOAuth {
         observer.on_event(AuthEvent::Browser {
             url: SecretString::from(authorize.to_string()),
         });
-        let callback = match await_callback(&listener, &state, cancel.clone()).await {
-            Ok(cb) => cb,
-            Err(ProxyError::AuthenticationCancelled) => {
-                return Err(ProxyError::AuthenticationCancelled);
+        let callback = if let Some(reader) = &options.manual_callback {
+            drop(listener);
+            let deadline = Instant::now() + FLOW_TIMEOUT;
+            let raw = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(ProxyError::AuthenticationCancelled),
+                _ = tokio::time::sleep_until(deadline) => {
+                    observer.on_event(AuthEvent::Progress {
+                        code: "callback_timeout",
+                    });
+                    return Err(ProxyError::AuthenticationFailed);
+                }
+                result = reader.read_callback_url(cancel.clone()) => match result {
+                    Ok(url) => url,
+                    Err(ProxyError::AuthenticationCancelled) => {
+                        return Err(ProxyError::AuthenticationCancelled);
+                    }
+                    Err(err) => {
+                        observer.on_event(AuthEvent::Progress {
+                            code: "manual_callback_read_failed",
+                        });
+                        return Err(err);
+                    }
+                },
+            };
+            match parse_manual_callback(raw.expose_secret(), bound_port, &state) {
+                Ok(cb) => cb,
+                Err(()) => {
+                    observer.on_event(AuthEvent::Progress {
+                        code: "manual_callback_invalid",
+                    });
+                    return Err(ProxyError::AuthenticationFailed);
+                }
             }
-            Err(err) => {
-                observer.on_event(AuthEvent::Progress {
-                    code: "callback_failed",
-                });
-                return Err(err);
+        } else {
+            match await_callback(&listener, &state, cancel.clone()).await {
+                Ok(cb) => cb,
+                Err(ProxyError::AuthenticationCancelled) => {
+                    return Err(ProxyError::AuthenticationCancelled);
+                }
+                Err(err) => {
+                    observer.on_event(AuthEvent::Progress {
+                        code: "callback_failed",
+                    });
+                    return Err(err);
+                }
             }
         };
         let client_id = match (registered_client, callback.client_id.as_deref()) {
@@ -462,6 +525,30 @@ async fn await_callback(
         }
     }
 }
+fn parse_manual_callback(
+    input: &str,
+    expected_port: u16,
+    expected_state: &str,
+) -> Result<Callback, ()> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.len() > 8192 {
+        return Err(());
+    }
+    let parsed = Url::parse(trimmed).map_err(|_| ())?;
+    if parsed.scheme() != "http"
+        || parsed.host_str() != Some("127.0.0.1")
+        || parsed.port() != Some(expected_port)
+        || parsed.path() != "/auth/callback"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(());
+    }
+    let query = parsed.query().ok_or(())?;
+    parse_callback(query, expected_state)
+}
+
 fn parse_callback(query: &str, expected_state: &str) -> Result<Callback, ()> {
     let (mut code, mut state, mut client_id, mut error) = (None, None, None, false);
     for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
@@ -802,6 +889,200 @@ mod tests {
         assert!(parse_callback("code=c&state=no", "s").is_err());
         assert!(parse_callback("code=c&state=s&error=denied", "s").is_err());
         assert!(parse_callback("code=c&state=s&client_id=dynamic_agent_client", "s").is_err());
+    }
+
+    #[test]
+    fn manual_callback_validates_loopback_origin_port_path_and_state() {
+        let valid = "  http://127.0.0.1:1455/auth/callback?code=c1&state=s1&client_id=oaiapp_1 \n";
+        let cb = parse_manual_callback(valid, 1455, "s1").unwrap();
+        assert_eq!(cb.code, "c1");
+        assert_eq!(cb.client_id.as_deref(), Some("oaiapp_1"));
+
+        for invalid in [
+            "",
+            "https://127.0.0.1:1455/auth/callback?code=c1&state=s1",
+            "http://localhost:1455/auth/callback?code=c1&state=s1",
+            "http://127.0.0.1:1456/auth/callback?code=c1&state=s1",
+            "http://127.0.0.1:1455/wrong?code=c1&state=s1",
+            "http://user@127.0.0.1:1455/auth/callback?code=c1&state=s1",
+            "http://127.0.0.1:1455/auth/callback?code=c1&state=s1#frag",
+            "http://127.0.0.1:1455/auth/callback?code=c1&state=wrong",
+            "http://127.0.0.1:1455/auth/callback?error=access_denied&state=s1",
+        ] {
+            assert!(
+                parse_manual_callback(invalid, 1455, "s1").is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn callback_port_and_manual_callback_work_end_to_end() {
+        use axum::{
+            Form, Json, Router,
+            routing::{get, post},
+        };
+        use std::{collections::HashMap, sync::Mutex};
+
+        struct ChannelObserver(tokio::sync::mpsc::UnboundedSender<String>);
+        impl AuthObserver for ChannelObserver {
+            fn on_event(&self, event: AuthEvent) {
+                if let AuthEvent::Browser { url } = event {
+                    let _ = self.0.send(url.expose_secret().to_owned());
+                }
+            }
+        }
+        struct ChannelManualReader(
+            tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<String>>>,
+        );
+        impl crate::ManualCallbackReader for ChannelManualReader {
+            fn read_callback_url(
+                &self,
+                _cancel: ShutdownSignal,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<SecretString, ProxyError>> + Send + '_>,
+            > {
+                Box::pin(async move {
+                    let rx = self
+                        .0
+                        .lock()
+                        .await
+                        .take()
+                        .ok_or(ProxyError::AuthenticationFailed)?;
+                    rx.await
+                        .map(SecretString::from)
+                        .map_err(|_| ProxyError::AuthenticationFailed)
+                })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let jwks = include_str!("fixtures/siwc-test-jwks-2026-12-02.json");
+        let expected: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
+        let token_expected = expected.clone();
+        let token_issuer = issuer.clone();
+        let disc_issuer = issuer.clone();
+        let app = Router::new()
+            .route(
+                "/.well-known/openid-configuration",
+                get(move || {
+                    let disc = disc_issuer.clone();
+                    async move {
+                        Json(serde_json::json!({
+                            "issuer": disc,
+                            "jwks_uri": format!("{disc}/jwks"),
+                            "revocation_endpoint": format!("{disc}/revoke"),
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/jwks",
+                get(move || async move { Json(serde_json::from_str::<serde_json::Value>(jwks).unwrap()) }),
+            )
+            .route(
+                "/api/accounts/oauth/token",
+                post(move |Form(form): Form<HashMap<String, String>>| {
+                    let expected = token_expected.clone();
+                    let iss = token_issuer.clone();
+                    async move {
+                        let (redirect_uri, nonce) = expected.lock().unwrap().clone().unwrap();
+                        assert_eq!(form.get("redirect_uri").map(String::as_str), Some(redirect_uri.as_str()));
+                        assert_eq!(form.get("client_id").map(String::as_str), Some("oaiapp_manual"));
+                        let key = crate::providers::openai::oidc::tests::signing_key();
+                        let claims = serde_json::json!({
+                            "iss": iss,
+                            "aud": ["oaiapp_manual"],
+                            "exp": SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs() + 120,
+                            "nonce": nonce,
+                            "sub": "manual-subject"
+                        });
+                        let id_token = crate::providers::openai::oidc::tests::signed_token(
+                            &key,
+                            "siwc-test-key",
+                            &claims,
+                        );
+                        Json(serde_json::json!({
+                            "access_token": "manual-access",
+                            "refresh_token": "manual-refresh",
+                            "id_token": id_token,
+                            "token_type": "Bearer",
+                            "expires_in": 3600,
+                            "scope": "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+                        }))
+                    }
+                }),
+            );
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let oauth = SiwcOAuth::for_test(&issuer).unwrap();
+        let host_id = "urn:uuid:9c2d6d7a-34a4-4f34-a204-74b7e8502912";
+
+        // Reject port 0.
+        let (tx0, _rx0) = tokio::sync::mpsc::unbounded_channel();
+        let bad = oauth
+            .login_with_options(
+                host_id,
+                None,
+                &crate::SiwcLoginOptions {
+                    callback_port: Some(0),
+                    manual_callback: None,
+                },
+                Arc::new(ChannelObserver(tx0)),
+                ShutdownSignal::new(),
+            )
+            .await;
+        assert!(matches!(
+            bad,
+            Err(ProxyError::InvalidConfiguration("invalid_callback_port"))
+        ));
+
+        // Pick a free ephemeral port, release it, then pass it as explicit --callback-port with --manual-callback.
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fixed_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let (url_tx, mut url_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (manual_tx, manual_rx) = tokio::sync::oneshot::channel();
+        let options = crate::SiwcLoginOptions {
+            callback_port: Some(fixed_port),
+            manual_callback: Some(Arc::new(ChannelManualReader(tokio::sync::Mutex::new(
+                Some(manual_rx),
+            )))),
+        };
+        let oauth_clone = oauth.clone();
+        let flow = tokio::spawn(async move {
+            oauth_clone
+                .login_with_options(
+                    host_id,
+                    None,
+                    &options,
+                    Arc::new(ChannelObserver(url_tx)),
+                    ShutdownSignal::new(),
+                )
+                .await
+        });
+        let authorize = Url::parse(&url_rx.recv().await.unwrap()).unwrap();
+        let params: HashMap<_, _> = authorize.query_pairs().into_owned().collect();
+        let expected_redirect = format!("http://127.0.0.1:{fixed_port}/auth/callback");
+        assert_eq!(
+            params.get("redirect_uri").map(String::as_str),
+            Some(expected_redirect.as_str())
+        );
+        *expected.lock().unwrap() = Some((expected_redirect.clone(), params["nonce"].clone()));
+        let pasted = format!(
+            "{expected_redirect}?code=manual-code&state={}&client_id=oaiapp_manual",
+            params["state"]
+        );
+        manual_tx.send(pasted).unwrap();
+        let grant = timeout(Duration::from_secs(3), flow)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(grant.client_id, "oaiapp_manual");
+        assert_eq!(grant.sub, "manual-subject");
+        task.abort();
     }
     #[test]
     fn only_uuid_v4_host_ids_and_issued_client_ids_are_accepted() {

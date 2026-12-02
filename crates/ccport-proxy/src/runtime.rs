@@ -462,7 +462,15 @@ impl ProxyRuntime {
         let binding = self.owned_binding(profile)?;
         match (&action, binding.provider) {
             (AuthAction::OpenAiSiwcBrowser, ProviderId::OpenAi) => {
-                self.siwc(binding)?.login(observer, cancel).await?;
+                let options = crate::SiwcLoginOptions::default();
+                self.siwc(binding)?
+                    .login(&options, observer, cancel)
+                    .await?;
+                self.reload_profile_views(profile).await;
+                return self.auth_status(profile).await;
+            }
+            (AuthAction::OpenAiSiwc(options), ProviderId::OpenAi) => {
+                self.siwc(binding)?.login(options, observer, cancel).await?;
                 self.reload_profile_views(profile).await;
                 return self.auth_status(profile).await;
             }

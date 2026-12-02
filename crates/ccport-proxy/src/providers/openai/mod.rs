@@ -175,6 +175,7 @@ impl SiwcManager {
 
     pub(crate) async fn login(
         &self,
+        options: &crate::SiwcLoginOptions,
         observer: Arc<dyn AuthObserver>,
         cancel: ShutdownSignal,
     ) -> Result<(), ProxyError> {
@@ -183,9 +184,10 @@ impl SiwcManager {
         let previous_revision = self.store.session().await?.map(|session| session.revision);
         let grant = self
             .oauth
-            .login(
+            .login_with_options(
                 &host,
                 previous.as_ref().map(|r| r.client_id.as_str()),
+                options,
                 observer,
                 cancel.clone(),
             )

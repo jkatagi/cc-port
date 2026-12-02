@@ -21,8 +21,8 @@ mod server;
 pub use auth::{
     AuthAction, AuthEvent, AuthObserver, CredentialBinding, CredentialMode, CredentialRevision,
     CredentialSource, CredentialState, CredentialStatus, CredentialStore, CredentialValue,
-    GlmDirectSpec, LogoutOptions, LogoutOutcome, OwnedBackend, SiwcCredential, StoreError,
-    StoredCredential,
+    GlmDirectSpec, LogoutOptions, LogoutOutcome, ManualCallbackReader, OwnedBackend,
+    SiwcCredential, SiwcLoginOptions, StoreError, StoredCredential,
 };
 pub use catalog::{
     CapabilitySupport, CatalogSnapshot, EffortCapabilities, EffortLevel, Freshness,

@@ -199,17 +199,43 @@ pub struct LogoutOutcome {
     pub already_signed_out: bool,
 }
 
+pub trait ManualCallbackReader: Send + Sync {
+    fn read_callback_url(
+        &self,
+        cancel: crate::ShutdownSignal,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<SecretString, ProxyError>> + Send + '_>,
+    >;
+}
+
+#[derive(Clone, Default)]
+pub struct SiwcLoginOptions {
+    pub callback_port: Option<u16>,
+    pub manual_callback: Option<std::sync::Arc<dyn ManualCallbackReader>>,
+}
+
+impl fmt::Debug for SiwcLoginOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SiwcLoginOptions")
+            .field("callback_port", &self.callback_port)
+            .field("manual_callback", &self.manual_callback.is_some())
+            .finish()
+    }
+}
+
 pub enum AuthAction {
     OpenAiSiwcBrowser,
+    OpenAiSiwc(SiwcLoginOptions),
     GlmApiKey(SecretString),
 }
 
 impl fmt::Debug for AuthAction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::OpenAiSiwcBrowser => "OpenAiSiwcBrowser",
-            Self::GlmApiKey(_) => "GlmApiKey(<redacted>)",
-        })
+        match self {
+            Self::OpenAiSiwcBrowser => f.write_str("OpenAiSiwcBrowser"),
+            Self::OpenAiSiwc(options) => f.debug_tuple("OpenAiSiwc").field(options).finish(),
+            Self::GlmApiKey(_) => f.write_str("GlmApiKey(<redacted>)"),
+        }
     }
 }
 

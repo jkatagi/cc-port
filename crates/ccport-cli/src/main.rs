@@ -192,12 +192,26 @@ fn run(command: Command) -> Result<Response> {
                     source,
                     profile,
                     stdin,
+                    callback_port,
+                    manual_callback,
                 },
         } => {
             if stdin && provider != ProviderId::Glm {
                 return Err(CliError::invalid(
                     "invalid_auth_input_mode",
                     "--stdin is only for GLM",
+                ));
+            }
+            if (callback_port.is_some() || manual_callback) && provider != ProviderId::OpenAi {
+                return Err(CliError::invalid(
+                    "invalid_auth_option",
+                    "--callback-port and --manual-callback are only for Sign in with ChatGPT",
+                ));
+            }
+            if callback_port == Some(0) {
+                return Err(CliError::invalid(
+                    "invalid_callback_port",
+                    "--callback-port must be between 1 and 65535",
                 ));
             }
             let loaded = config::load(app.config_file())?;
@@ -209,7 +223,14 @@ fn run(command: Command) -> Result<Response> {
                 Some(name),
                 source.map(|source| (provider, source)),
             )?;
-            async_supervised(auth::login(&runtime, &policy, provider, stdin))
+            async_supervised(auth::login(
+                &runtime,
+                &policy,
+                provider,
+                stdin,
+                callback_port,
+                manual_callback,
+            ))
         }
         Command::Auth {
             command:

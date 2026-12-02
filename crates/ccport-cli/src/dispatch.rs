@@ -130,6 +130,12 @@ pub(crate) enum Auth {
         /// Read a GLM API key from non-terminal stdin
         #[arg(long)]
         stdin: bool,
+        /// Fixed IPv4 loopback port (1-65535) for Sign in with ChatGPT OAuth callback
+        #[arg(long)]
+        callback_port: Option<u16>,
+        /// Paste the full redirect URL in the terminal instead of listening for a browser callback
+        #[arg(long)]
+        manual_callback: bool,
     },
     Logout {
         #[arg(long)]

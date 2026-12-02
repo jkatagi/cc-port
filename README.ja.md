@@ -73,6 +73,8 @@ ccport doctor --profile openai
 
 `openai` profile は `source = "siwc"` を使い、独立した `<state_dir>/siwc/` に保存します（directory `0700`、file `0600`）。初回ログインでは OAuth 開始前に `/dev/tty` でプライバシー通知とプラン利用説明を表示し、明示的な同意を得ます。SIWC access / refresh token は ccport 内部に留まり、子プロセスの環境変数やファイルには渡しません。管理起動時は `Using ChatGPT plan` と [Usage ページ](https://chatgpt.com/settings/usage) を表示します。固定の週次リセット周期は約束しません。`auth logout` はローカル session を削除してリモート失効を試みます。`auth logout --forget-registration` はローカル登録も削除します。ローカル logout だけではリモート登録は切断されないため、ChatGPT Settings から対象アプリを切断してください。
 
+公式 SIWC は IPv4 loopback への Authorization Code + PKCE のみに対応し、Device Auth フローは提供されていません。ローカルにブラウザーがない SSH / ヘッドレス環境では、固定ポートと SSH ポートフォワードを併用する（`ssh -L 1455:127.0.0.1:1455 <host>` と `ccport auth login --provider openai --callback-port 1455`）か、ポートフォワード不要でブラウザーの最終リダイレクト URL を端末へ貼り付ける（`ccport auth login --provider openai --manual-callback`）方式を利用できます。
+
 ## 接続・認証サポート
 
 | Provider | 単独 proxy | 直接接続 | 混在 profile |

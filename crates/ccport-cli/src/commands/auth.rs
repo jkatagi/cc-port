@@ -1,6 +1,7 @@
 use ccport_proxy::{
     AuthAction, AuthEvent, AuthObserver, CredentialMode, CredentialState, CredentialStatus,
-    ProfileRoutingPolicy, ProviderId, ProxyErrorKind, ShutdownSignal,
+    ManualCallbackReader, ProfileRoutingPolicy, ProviderId, ProxyError, ProxyErrorKind,
+    ShutdownSignal, SiwcLoginOptions,
 };
 use secrecy::SecretString;
 use serde_json::json;
@@ -239,6 +240,90 @@ async fn confirm_siwc_privacy(_: &mut crate::launch::supervise::Signals) -> Resu
 }
 
 const MAX_GLM_KEY_BYTES: usize = 4096;
+const MAX_CALLBACK_URL_BYTES: usize = 8192;
+
+struct TerminalManualCallbackReader;
+
+impl ManualCallbackReader for TerminalManualCallbackReader {
+    fn read_callback_url(
+        &self,
+        cancel: ShutdownSignal,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = std::result::Result<SecretString, ProxyError>>
+                + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async move { read_manual_callback_terminal(cancel).await })
+    }
+}
+
+#[cfg(unix)]
+async fn read_manual_callback_terminal(
+    cancel: ShutdownSignal,
+) -> std::result::Result<SecretString, ProxyError> {
+    if cancel.is_cancelled() {
+        return Err(ProxyError::AuthenticationCancelled);
+    }
+    let (cancel_reader, cancel_writer) =
+        io::pipe().map_err(|_| ProxyError::AuthenticationFailed)?;
+    let mut reader = tokio::task::spawn_blocking(move || read_callback_url_blocking(cancel_reader));
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            drop(cancel_writer);
+            let _ = reader.await;
+            Err(ProxyError::AuthenticationCancelled)
+        }
+        result = &mut reader => result.map_err(|_| ProxyError::AuthenticationFailed)?,
+    }
+}
+
+#[cfg(unix)]
+fn read_callback_url_blocking(
+    cancel: io::PipeReader,
+) -> std::result::Result<SecretString, ProxyError> {
+    let terminal = open_input_terminal().map_err(|_| ProxyError::AuthenticationFailed)?;
+    let no_echo =
+        NoEchoGuard::enable(terminal.as_fd()).map_err(|_| ProxyError::AuthenticationFailed)?;
+    let mut prompt = &terminal;
+    writeln!(
+        prompt,
+        "Paste the full redirect URL from your browser (input will not be shown):"
+    )
+    .and_then(|()| prompt.flush())
+    .map_err(|_| ProxyError::AuthenticationFailed)?;
+    let mut buffer = vec![0_u8; MAX_CALLBACK_URL_BYTES + 3];
+    let result = read_terminal_line(&terminal, &cancel, &mut buffer)
+        .map_err(|_| ProxyError::AuthenticationFailed)
+        .and_then(|n| parse_callback_url_line(&buffer[..n]));
+    drop(no_echo);
+    let _ = writeln!(prompt);
+    result
+}
+
+#[cfg(not(unix))]
+async fn read_manual_callback_terminal(
+    _cancel: ShutdownSignal,
+) -> std::result::Result<SecretString, ProxyError> {
+    Err(ProxyError::AuthenticationFailed)
+}
+
+fn parse_callback_url_line(bytes: &[u8]) -> std::result::Result<SecretString, ProxyError> {
+    if bytes.len() > MAX_CALLBACK_URL_BYTES + 2 {
+        return Err(ProxyError::AuthenticationFailed);
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| ProxyError::AuthenticationFailed)?;
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_CALLBACK_URL_BYTES
+        || trimmed.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err(ProxyError::AuthenticationFailed);
+    }
+    Ok(SecretString::from(trimmed.to_owned()))
+}
 
 struct TerminalAuthObserver;
 
@@ -600,6 +685,8 @@ pub(crate) async fn login(
     policy: &ProfileRoutingPolicy,
     provider: ProviderId,
     stdin: bool,
+    callback_port: Option<u16>,
+    manual_callback: bool,
 ) -> Result<Response> {
     let id = binding(policy, provider)?;
     let before = runtime.auth_status(id).await?;
@@ -609,6 +696,15 @@ pub(crate) async fn login(
         if before.client_registered != Some(true) {
             confirm_siwc_privacy(&mut signals).await?;
         }
+        if manual_callback {
+            use std::io::IsTerminal;
+            if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+                return Err(CliError::invalid(
+                    "auth_terminal_required",
+                    "--manual-callback requires a foreground terminal",
+                ));
+            }
+        }
         terminal_output().map_err(|_| {
             CliError::invalid(
                 "auth_terminal_required",
@@ -617,7 +713,11 @@ pub(crate) async fn login(
         })?;
     }
     let action = match provider {
-        ProviderId::OpenAi => AuthAction::OpenAiSiwcBrowser,
+        ProviderId::OpenAi => AuthAction::OpenAiSiwc(SiwcLoginOptions {
+            callback_port,
+            manual_callback: manual_callback
+                .then(|| Arc::new(TerminalManualCallbackReader) as Arc<dyn ManualCallbackReader>),
+        }),
         ProviderId::Glm => AuthAction::GlmApiKey(read_glm_key(stdin).await?),
         _ => {
             return Err(CliError::invalid(

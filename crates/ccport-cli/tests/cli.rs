@@ -1370,6 +1370,119 @@ fn openai_login_requires_foreground_consent_before_oauth_or_writes() {
 }
 
 #[test]
+fn openai_headless_login_flags_validate_and_manual_callback_hides_echo() {
+    use std::os::fd::AsRawFd;
+
+    fn echo_is_on(terminal: &fs::File) -> bool {
+        // SAFETY: Pass a valid PTY fd and a writable termios buffer.
+        unsafe {
+            let mut attrs = std::mem::zeroed::<libc::termios>();
+            assert_eq!(libc::tcgetattr(terminal.as_raw_fd(), &mut attrs), 0);
+            attrs.c_lflag & libc::ECHO != 0
+        }
+    }
+
+    let f = Fixture::new();
+    f.init_profiles();
+    status(
+        &f.exec(&[
+            "auth",
+            "login",
+            "--provider",
+            "glm",
+            "--profile",
+            "glm",
+            "--callback-port",
+            "1455",
+        ]),
+        2,
+    );
+    status(
+        &f.exec(&[
+            "auth",
+            "login",
+            "--provider",
+            "glm",
+            "--profile",
+            "glm",
+            "--manual-callback",
+        ]),
+        2,
+    );
+    status(
+        &f.exec(&[
+            "auth",
+            "login",
+            "--provider",
+            "openai",
+            "--callback-port",
+            "0",
+        ]),
+        2,
+    );
+
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let port_str = port.to_string();
+    let secret_paste = "http://127.0.0.1:9999/auth/callback?code=must-not-echo&state=wrong";
+
+    for (paste, expected_code) in [(format!("{secret_paste}\n"), 1), ("\x03".to_owned(), 130)] {
+        let mut command = f.command();
+        command.args([
+            "auth",
+            "login",
+            "--provider",
+            "openai",
+            "--callback-port",
+            &port_str,
+            "--manual-callback",
+        ]);
+        let (mut child, mut master) = PtyChild::spawn(&command);
+        let mut output = Vec::new();
+        until(|| {
+            drain_pty(&mut master, &mut output);
+            String::from_utf8_lossy(&output)
+                .contains("Type 'Continue with ChatGPT'")
+                .then_some(())
+        });
+        master.write_all(b"Continue with ChatGPT\n").unwrap();
+        until(|| {
+            drain_pty(&mut master, &mut output);
+            String::from_utf8_lossy(&output)
+                .contains("Paste the full redirect URL from your browser")
+                .then_some(())
+        });
+        let text = String::from_utf8_lossy(&output);
+        assert!(
+            text.contains(&format!(
+                "http%3A%2F%2F127.0.0.1%3A{port}%2Fauth%2Fcallback"
+            )),
+            "{text}"
+        );
+        assert!(
+            !echo_is_on(&master),
+            "Terminal echo was not disabled while waiting for manual callback URL"
+        );
+        master.write_all(paste.as_bytes()).unwrap();
+        assert_eq!(
+            child.exit(&mut master, &mut output),
+            expected_code,
+            "{}",
+            String::from_utf8_lossy(&output)
+        );
+        assert!(
+            echo_is_on(&master),
+            "Terminal echo was not restored after manual callback"
+        );
+        assert!(
+            !String::from_utf8_lossy(&output).contains("must-not-echo"),
+            "Manual callback URL echoed back to terminal"
+        );
+    }
+}
+
+#[test]
 fn glm_terminal_login_reads_without_echo_and_restores_it() {
     use std::os::fd::AsRawFd;
 
