@@ -516,9 +516,10 @@ pub(crate) fn verify_directory_ancestor(metadata: &fs::Metadata) -> Result<(), S
         use std::os::unix::fs::MetadataExt;
         // Reject ancestors owned by other users or replaceable by them.
         // Allow sticky shared directories such as /tmp when ownership is verified at each level.
-        if !trusted_owner(metadata)
-            || (metadata.mode() & 0o022 != 0 && metadata.mode() & 0o1000 == 0)
-        {
+        let safe_user_dir = owned_by_current_user(metadata) && safe_mode(metadata, 0o022);
+        let safe_root_dir =
+            metadata.uid() == 0 && (metadata.mode() & 0o022 == 0 || metadata.mode() & 0o1000 != 0);
+        if !safe_user_dir && !safe_root_dir {
             return Err(SettingsError::UnsafePermissions);
         }
     }
@@ -649,11 +650,87 @@ fn local_destination(
     Ok(cursor)
 }
 
+#[cfg(unix)]
+fn parse_user_private_group(uid: u32, gid: u32, passwd: &str, group: &str) -> Option<u32> {
+    let mut user_name: Option<&str> = None;
+    for line in passwd.lines() {
+        let mut fields = line.split(':');
+        let (Some(name), Some(_), Some(uid_str), Some(gid_str)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let Ok(entry_uid) = uid_str.parse::<u32>() else {
+            continue;
+        };
+        let Ok(entry_gid) = gid_str.parse::<u32>() else {
+            continue;
+        };
+        if entry_uid == uid {
+            if user_name.is_some() || name.is_empty() || entry_gid != gid {
+                return None;
+            }
+            user_name = Some(name);
+        } else if entry_gid == gid {
+            return None;
+        }
+    }
+    let user_name = user_name?;
+    let mut matched = false;
+    for line in group.lines() {
+        let mut fields = line.split(':');
+        let (Some(name), Some(_), Some(gid_str), Some(members)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let Ok(entry_gid) = gid_str.parse::<u32>() else {
+            continue;
+        };
+        if entry_gid != gid {
+            continue;
+        }
+        if matched || name != user_name {
+            return None;
+        }
+        let members = members.trim();
+        if !members.is_empty() && members.split(',').any(|member| member != user_name) {
+            return None;
+        }
+        matched = true;
+    }
+    matched.then_some(gid)
+}
+
+#[cfg(unix)]
+pub(crate) fn user_private_group() -> Option<u32> {
+    use std::sync::OnceLock;
+    static CACHED: OnceLock<Option<u32>> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        // SAFETY: geteuid and getegid take no inputs and do not mutate shared state.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let passwd = fs::read_to_string("/etc/passwd").ok()?;
+        let group = fs::read_to_string("/etc/group").ok()?;
+        parse_user_private_group(uid, gid, &passwd, &group)
+    })
+}
+
 pub(crate) fn safe_mode(meta: &fs::Metadata, forbidden: u32) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        owned_by_current_user(meta) && meta.mode() & forbidden == 0
+        if !owned_by_current_user(meta) {
+            return false;
+        }
+        let mode = meta.mode();
+        if mode & forbidden == 0 {
+            return true;
+        }
+        // On systems with User Private Groups (e.g. Ubuntu default umask 0002), group-write on
+        // non-secret files/directories (forbidden == 0o022) is writable only by the effective user.
+        forbidden == 0o022
+            && mode & 0o002 == 0
+            && user_private_group().is_some_and(|upg| meta.gid() == upg)
     }
     #[cfg(not(unix))]
     {
@@ -1098,20 +1175,35 @@ mod tests {
 
     #[test]
     fn refuses_to_adopt_untrusted_profile_paths() {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
         let temp = tempdir().unwrap();
         let profile = temp.path().join("claude/profiles/mixed");
         create_dirs(&profile).unwrap();
-        for mode in [0o775, 0o757] {
-            fs::set_permissions(&profile, fs::Permissions::from_mode(mode)).unwrap();
+        fs::set_permissions(&profile, fs::Permissions::from_mode(0o757)).unwrap();
+        assert!(matches!(
+            ensure_profile_dir(&profile),
+            Err(SettingsError::UnsafePermissions)
+        ));
+        assert_eq!(
+            fs::metadata(&profile).unwrap().permissions().mode() & 0o777,
+            0o757
+        );
+        fs::set_permissions(&profile, fs::Permissions::from_mode(0o775)).unwrap();
+        if user_private_group().is_some_and(|upg| fs::metadata(&profile).unwrap().gid() == upg) {
+            ensure_profile_dir(&profile).unwrap();
+            assert_eq!(
+                fs::metadata(&profile).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        } else {
             assert!(matches!(
                 ensure_profile_dir(&profile),
                 Err(SettingsError::UnsafePermissions)
             ));
             assert_eq!(
                 fs::metadata(&profile).unwrap().permissions().mode() & 0o777,
-                mode
+                0o775
             );
         }
         fs::remove_dir(&profile).unwrap();
@@ -1126,6 +1218,32 @@ mod tests {
         assert_eq!(
             fs::metadata(target).unwrap().permissions().mode() & 0o777,
             0o755
+        );
+    }
+
+    #[test]
+    fn user_private_group_parser_accepts_only_single_user_private_groups() {
+        let passwd = "root:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000:Alice:/home/alice:/bin/bash\nbob:x:1001:1001:Bob:/home/bob:/bin/bash\n";
+        let group = "root:x:0:\nalice:x:1000:\nbob:x:1001:bob\nstaff:x:20:alice,bob\n";
+        assert_eq!(
+            parse_user_private_group(1000, 1000, passwd, group),
+            Some(1000)
+        );
+        assert_eq!(
+            parse_user_private_group(1001, 1001, passwd, group),
+            Some(1001)
+        );
+        assert_eq!(parse_user_private_group(1000, 20, passwd, group), None);
+        let shared_group = "alice:x:1000:bob\n";
+        assert_eq!(
+            parse_user_private_group(1000, 1000, passwd, shared_group),
+            None
+        );
+        let shared_primary =
+            "alice:x:1000:1000::/home/alice:/bin/bash\nbob:x:1001:1000::/home/bob:/bin/bash\n";
+        assert_eq!(
+            parse_user_private_group(1000, 1000, shared_primary, group),
+            None
         );
     }
 

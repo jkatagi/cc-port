@@ -262,17 +262,7 @@ fn read(path: &Path) -> Result<Option<String>> {
 }
 
 fn trusted(metadata: &fs::Metadata, disallowed: u32) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        // SAFETY: geteuid takes no input and does not change shared state.
-        metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & disallowed == 0
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (metadata, disallowed);
-        false
-    }
+    crate::launch::settings::safe_mode(metadata, disallowed)
 }
 
 fn lock(path: &Path) -> Result<File> {

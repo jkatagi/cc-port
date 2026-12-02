@@ -584,7 +584,7 @@ fn ensure_private_dir(path: &Path) -> Result<(), StoreError> {
                     let metadata = fs::symlink_metadata(parent).map_err(map_io)?;
                     if !metadata.is_dir()
                         || metadata.uid() != unsafe { libc::geteuid() }
-                        || metadata.permissions().mode() & 0o022 != 0
+                        || !parent_dir_mode_safe(&metadata)
                     {
                         return Err(StoreError::PermissionDenied);
                     }
@@ -604,6 +604,70 @@ fn ensure_private_dir(path: &Path) -> Result<(), StoreError> {
         Err(error) => return Err(map_io(error)),
     }
     Ok(())
+}
+
+fn parent_dir_mode_safe(metadata: &fs::Metadata) -> bool {
+    let mode = metadata.permissions().mode();
+    if mode & 0o022 == 0 {
+        return true;
+    }
+    if mode & 0o002 != 0 {
+        return false;
+    }
+    use std::sync::OnceLock;
+    static UPG: OnceLock<Option<u32>> = OnceLock::new();
+    let upg = *UPG.get_or_init(|| {
+        // SAFETY: geteuid and getegid take no inputs and do not mutate shared state.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let passwd = fs::read_to_string("/etc/passwd").ok()?;
+        let group = fs::read_to_string("/etc/group").ok()?;
+        let mut user_name: Option<&str> = None;
+        for line in passwd.lines() {
+            let mut fields = line.split(':');
+            let (Some(name), Some(_), Some(uid_s), Some(gid_s)) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            let (Ok(u), Ok(g)) = (uid_s.parse::<u32>(), gid_s.parse::<u32>()) else {
+                continue;
+            };
+            if u == uid {
+                if user_name.is_some() || name.is_empty() || g != gid {
+                    return None;
+                }
+                user_name = Some(name);
+            } else if g == gid {
+                return None;
+            }
+        }
+        let user_name = user_name?;
+        let mut matched = false;
+        for line in group.lines() {
+            let mut fields = line.split(':');
+            let (Some(name), Some(_), Some(gid_s), Some(members)) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            let Ok(g) = gid_s.parse::<u32>() else {
+                continue;
+            };
+            if g != gid {
+                continue;
+            }
+            if matched || name != user_name {
+                return None;
+            }
+            let members = members.trim();
+            if !members.is_empty() && members.split(',').any(|m| m != user_name) {
+                return None;
+            }
+            matched = true;
+        }
+        matched.then_some(gid)
+    });
+    upg.is_some_and(|g| metadata.gid() == g)
 }
 
 fn private_dir_exists(path: &Path) -> Result<bool, StoreError> {
