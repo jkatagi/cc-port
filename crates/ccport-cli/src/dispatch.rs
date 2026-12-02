@@ -127,8 +127,7 @@ pub(crate) enum Auth {
         source: Option<Source>,
         #[arg(long)]
         profile: Option<String>,
-        #[arg(long, conflicts_with = "stdin")]
-        device: bool,
+        /// Read a GLM API key from non-terminal stdin
         #[arg(long)]
         stdin: bool,
     },
@@ -139,6 +138,9 @@ pub(crate) enum Auth {
         source: Option<Source>,
         #[arg(long)]
         profile: Option<String>,
+        /// Also remove the local Sign in with ChatGPT registration
+        #[arg(long)]
+        forget_registration: bool,
     },
 }
 
@@ -153,10 +155,7 @@ pub(crate) enum Profiles {
     SetDefault {
         name: String,
     },
-    Init {
-        #[arg(long)]
-        from_bash: bool,
-    },
+    Init,
 }
 
 #[derive(Subcommand)]

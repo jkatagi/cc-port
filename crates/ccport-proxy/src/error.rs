@@ -65,6 +65,11 @@ impl ProxyError {
     }
 
     pub const fn code(&self) -> &'static str {
+        if let Self::InvalidConfiguration(code) = self
+            && matches!(code.as_bytes(), [b's', b'i', b'w', b'c', b'_', ..])
+        {
+            return code;
+        }
         match self.kind() {
             ProxyErrorKind::InvalidConfiguration => "invalid_configuration",
             ProxyErrorKind::MissingCredential => "missing_credential",

@@ -547,7 +547,7 @@ mod tests {
                 "--setting-sources=local",
             ],
             &["--model", "--continue"],
-            &["--model", "gpt-6.2-sol", "--model=codex:gpt-6.2-sol"],
+            &["--model", "gpt-6.2-sol", "--model=openai:gpt-6.2-sol"],
             &[
                 "--append-system-prompt",
                 "one",

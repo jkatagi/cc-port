@@ -48,6 +48,16 @@ pub(crate) fn validate_bind(bind: Ipv4Addr) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn validate_profile(policy: &ProfileRoutingPolicy) -> Result<()> {
+    if policy.allowed.contains(&ccport_proxy::ProviderId::OpenAi) {
+        return Err(CliError::invalid(
+            "siwc_standalone_serve_forbidden",
+            "Profiles that include Sign in with ChatGPT cannot be used with ccport serve. Use ccport launch or managed MCP delegation",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn run(
     runtime: &ProxyRuntime,
     policy: ProfileRoutingPolicy,
@@ -56,10 +66,11 @@ pub(crate) async fn run(
     port: Option<u16>,
 ) -> Result<Response> {
     validate_bind(bind)?;
+    validate_profile(&policy)?;
     runtime.validate_policy(&policy)?;
     let mut signals = crate::launch::supervise::Signals::new()?;
     let ingress = IngressKey::generate()?;
-    let mut config = ProxyConfig::new(policy.clone(), ingress.clone());
+    let mut config = ProxyConfig::for_standalone_serve(policy.clone(), ingress.clone());
     config.bind = ListenSpec::Address(SocketAddr::new(bind.into(), port.unwrap_or(0)));
     let mut handle = tokio::select! {
         biased;

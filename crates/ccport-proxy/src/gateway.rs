@@ -17,12 +17,10 @@ use serde::{
 };
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tokio_util::sync::CancellationToken;
 
 use crate::auth::cache::CredentialCache;
-use crate::budget::retain_budget;
-use crate::catalog::effort;
-use crate::codex_dispatch::{CodexDispatch, invalid};
+use crate::budget::{OpenAiBudget, retain_budget};
 use crate::compat::errors::{ProviderFailure, classify_anthropic_error, classify_http_status};
 use crate::compat::history::{HistoryLedger, HistoryScope};
 use crate::compat::request_checks::{RequestChecks, estimate_json};
@@ -30,12 +28,16 @@ use crate::compat::resilience::{
     CircuitBreaker, FailureDisposition, Trial, disposition, watch_response,
 };
 use crate::diagnostics::{Diagnostics, FailureEvent, FailureStage};
-use crate::providers::{anthropic::ClaudeRelay, glm::GlmAdapter};
+use crate::providers::{
+    anthropic::ClaudeRelay,
+    glm::GlmAdapter,
+    openai::{SiwcManager, responses::SiwcResponses},
+};
 use crate::request_identity::ConversationIdentity;
 use crate::server::Dispatch;
 use crate::{
-    CredentialValue, ProviderId, ProxyError, ProxyRuntime, ReasoningPortability, ResolveOptions,
-    RoutingMode, SecretString, StoreError,
+    CredentialValue, OpenAiRegistrationBinding, ProviderId, ProxyError, ProxyRuntime,
+    ResolveOptions, RoutingMode, SecretString, StoreError,
 };
 
 pub(crate) enum GlmCredential {
@@ -59,7 +61,12 @@ impl GlmCredential {
 }
 
 pub(crate) enum Backend {
-    Codex(Box<CodexDispatch>),
+    OpenAi {
+        client: SiwcResponses,
+        auth: Arc<SiwcManager>,
+        enrollment: Option<OpenAiRegistrationBinding>,
+        budget: Arc<OpenAiBudget>,
+    },
     Claude(ClaudeRelay),
     Glm(GlmAdapter, GlmCredential),
 }
@@ -72,8 +79,6 @@ pub(crate) struct Gateway {
     diagnostics: Arc<Diagnostics>,
     history: Option<Arc<HistoryLedger>>,
     scope_key: [u8; 32],
-    discovery: TaskTracker,
-    cancel_discovery: CancellationToken,
 }
 
 impl Gateway {
@@ -101,28 +106,7 @@ impl Gateway {
             diagnostics,
             history,
             scope_key,
-            discovery: TaskTracker::new(),
-            cancel_discovery: CancellationToken::new(),
         })
-    }
-
-    pub(crate) fn schedule_remote_refresh(&self) {
-        let runtime = self.runtime.clone();
-        let options = self.options.clone();
-        let cancel = self.cancel_discovery.clone();
-        self.discovery.spawn(async move {
-            let update = async {
-                // Keep listener startup independent of the refresh schedule and cache expiry.
-                let mut ticks = tokio::time::interval(Duration::from_secs(60));
-                ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                loop {
-                    ticks.tick().await;
-                    let _ = runtime.refresh_remote(&options, false).await;
-                    let _ = runtime.catalog(&options).await;
-                }
-            };
-            tokio::select! { biased; _ = cancel.cancelled() => (), _ = update => () }
-        });
     }
 
     fn identity(&self, provider: ProviderId, provider_credential: &[u8]) -> [u8; 32] {
@@ -142,15 +126,6 @@ impl Gateway {
 
 #[async_trait::async_trait]
 impl Dispatch for Gateway {
-    async fn drained(&self) {
-        self.cancel_discovery.cancel();
-        self.discovery.close();
-        self.discovery.wait().await;
-        if let Some(Backend::Codex(backend)) = self.backends.get(&ProviderId::Codex) {
-            backend.drained().await;
-        }
-    }
-
     async fn handle(
         &self,
         path: &str,
@@ -160,20 +135,15 @@ impl Dispatch for Gateway {
         cancel: CancellationToken,
     ) -> Response {
         let will_list = path == "/v1/models";
-        let openai = matches!(path, "/v1/chat/completions" | "/v1/responses");
         let snapshot = match self.runtime.catalog(&self.options).await {
             Ok(snapshot) => snapshot,
-            Err(_) => return failure_response(ProviderFailure::UpstreamUnavailable, openai),
+            Err(_) => return failure_response(ProviderFailure::UpstreamUnavailable),
         };
         if will_list {
             return crate::catalog::wire::list(&snapshot, query);
         }
-        if openai && bytes.len() > crate::openai_compat::MAX_OPENAI_REQUEST_BYTES {
-            return failure_response(ProviderFailure::InboundTooLarge, true);
-        }
         let Ok(StrictValue(mut body)) = serde_json::from_slice::<StrictValue>(&bytes) else {
-            return invalid(
-                openai,
+            return crate::anthropic::json_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
                 "The request body is invalid JSON or contains duplicate keys.",
@@ -185,58 +155,31 @@ impl Dispatch for Gateway {
             .filter(|id| !id.is_empty())
             .map(str::to_owned)
         else {
-            return invalid(
-                openai,
+            return crate::anthropic::json_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
                 "The model field is required.",
             );
         };
         if requested.starts_with('@') {
-            return invalid(
-                openai,
+            return crate::anthropic::json_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
                 "Resolve the role to a public model ID on the client.",
             );
         }
-        let resolved = snapshot.resolve(&requested).ok().or_else(|| {
-            snapshot
-                .resolve(&crate::registry::normalize_incoming_model(&requested))
-                .ok()
-                .filter(|entry| entry.provider == ProviderId::Codex)
-        });
-        let Some(entry) = resolved else {
-            return failure_response(ProviderFailure::UnknownModel, openai);
+        let Ok(entry) = snapshot.resolve(&requested) else {
+            return failure_response(ProviderFailure::UnknownModel);
         };
         let Some(backend) = self.backends.get(&entry.provider) else {
-            return failure_response(ProviderFailure::UnknownModel, openai);
+            return failure_response(ProviderFailure::UnknownModel);
         };
         if entry.provider == ProviderId::Claude && requested != entry.upstream_id {
-            return invalid(
-                false,
+            return crate::anthropic::json_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
                 "Use the actual Claude model ID, not an alias.",
             );
-        }
-        let planned_effort = if entry.provider == ProviderId::Codex {
-            match effort::select(path, &body, entry) {
-                Ok(value) => value,
-                Err(message) => {
-                    return invalid(
-                        openai,
-                        StatusCode::BAD_REQUEST,
-                        "invalid_request_error",
-                        message,
-                    );
-                }
-            }
-        } else {
-            effort::Selection::Legacy
-        };
-        if path == "/v1/responses" && crate::compat::request_checks::has_unverified_file(&body) {
-            return failure_response(ProviderFailure::UnsupportedCapability, true);
         }
         let checks = RequestChecks::new(entry, &self.options.routing);
         let started = Instant::now();
@@ -256,10 +199,15 @@ impl Dispatch for Gateway {
             request_bytes: Some(request_len),
             response_bytes: None,
         };
-        if (self.history.is_some() || entry.provider == ProviderId::Glm)
+        if entry.provider == ProviderId::OpenAi
+            && crate::providers::openai::responses::contains_unsupported_media(&body)
+        {
+            return self.preflight_failed(event, ProviderFailure::UnsupportedCapability);
+        }
+        if (self.history.is_some() || entry.provider != ProviderId::Claude)
             && has_unsupported_server_state(&body, entry.provider)
         {
-            return self.preflight_failed(event, ProviderFailure::UnsupportedCapability, openai);
+            return self.preflight_failed(event, ProviderFailure::UnsupportedCapability);
         }
         let is_count = path == "/v1/messages/count_tokens";
         let glm_key = if let Backend::Glm(_, credentials) = backend
@@ -268,26 +216,13 @@ impl Dispatch for Gateway {
             match credentials.load().await {
                 Ok(key) => key,
                 Err(_) if is_count => None,
-                Err(_) => return failure_response(ProviderFailure::Authentication, false),
+                Err(_) => return failure_response(ProviderFailure::Authentication),
             }
         } else {
             None
         };
-        let codex_identity = if self.history.is_some()
-            && (entry.provider == ProviderId::Codex
-                || self.options.routing.reasoning == ReasoningPortability::VerifiedProviderSummary)
-            && let Some(Backend::Codex(codex)) = self.backends.get(&ProviderId::Codex)
-        {
-            codex
-                .replay_identity()
-                .await
-                .map(|id| self.identity(ProviderId::Codex, &id))
-        } else {
-            None
-        };
         let scope = if self.history.is_some() {
-            let credential =
-                self.target_identity(backend, &headers, glm_key.as_ref(), codex_identity);
+            let credential = self.target_identity(backend, &headers, glm_key.as_ref());
             let session = ConversationIdentity::from_headers(&headers).map(|id| match id {
                 ConversationIdentity::Main(session) => format!("main:{session}"),
                 ConversationIdentity::Agent(session, agent) => {
@@ -307,15 +242,10 @@ impl Dispatch for Gateway {
         let mut adapted = false;
         if let Some(history) = &self.history {
             let translates_claude_envelope = entry.provider != ProviderId::Claude;
-            adapted = match history.transform_with_codex_source(
-                scope.as_ref(),
-                codex_identity,
-                &mut body,
-                self.options.routing.reasoning,
-            ) {
+            adapted = match history.transform(scope.as_ref(), &mut body) {
                 Ok(adapted) => adapted,
                 Err(_) => {
-                    return self.preflight_failed(event, ProviderFailure::InvalidRequest, openai);
+                    return self.preflight_failed(event, ProviderFailure::InvalidRequest);
                 }
             };
             if translates_claude_envelope && let Some(body) = body.as_object_mut() {
@@ -332,14 +262,13 @@ impl Dispatch for Gateway {
                 body.get("max_tokens").and_then(Value::as_u64),
             )
         {
-            return self.preflight_failed(event, failure, false);
+            return self.preflight_failed(event, failure);
         }
         let trial = if !is_count || entry.provider == ProviderId::Claude {
             match self.breakers[&entry.provider].begin() {
                 Ok(trial) => Some(trial),
                 Err(open) => {
-                    let mut response =
-                        self.preflight_failed(event, ProviderFailure::Overloaded, openai);
+                    let mut response = self.preflight_failed(event, ProviderFailure::Overloaded);
                     if let Ok(value) =
                         http::HeaderValue::from_str(&open.retry_after.as_secs().max(1).to_string())
                     {
@@ -354,30 +283,60 @@ impl Dispatch for Gateway {
             None
         };
         let response = match backend {
-            Backend::Codex(codex) => {
-                codex
-                    .handle(
-                        path,
-                        headers,
-                        body,
-                        entry,
+            Backend::OpenAi {
+                client,
+                auth,
+                enrollment,
+                budget,
+            } => {
+                if is_count {
+                    client.handle(path, body, entry, None, checks).await
+                } else {
+                    let Some(expected) = enrollment
+                        .as_ref()
+                        .filter(|binding| snapshot.openai_binding() == Some(*binding))
+                    else {
+                        return self.preflight_failed(event, ProviderFailure::Authentication);
+                    };
+                    let Ok(lease) = budget.acquire(&cancel).await else {
+                        return self.preflight_failed(event, ProviderFailure::Overloaded);
+                    };
+                    let credential = match auth.access(expected).await {
+                        Ok(credential) => credential,
+                        Err(ProxyError::InvalidConfiguration("siwc_scope_not_granted")) => {
+                            return self.preflight_failed(
+                                event,
+                                ProviderFailure::Siwc(
+                                    crate::compat::errors::SiwcFailure::ScopeNotAuthorized,
+                                ),
+                            );
+                        }
+                        Err(
+                            ProxyError::MissingCredential
+                            | ProxyError::InvalidConfiguration("siwc_registration_changed"),
+                        ) => {
+                            return self.preflight_failed(event, ProviderFailure::Authentication);
+                        }
+                        Err(_) => {
+                            return self
+                                .preflight_failed(event, ProviderFailure::UpstreamUnavailable);
+                        }
+                    };
+                    retain_budget(
+                        client
+                            .handle(path, body, entry, Some(&credential.access), checks)
+                            .await,
+                        lease,
                         cancel.clone(),
-                        planned_effort,
-                        checks,
-                        snapshot.codex_identity(),
                     )
-                    .await
+                }
             }
             Backend::Claude(claude) => {
                 let body_bytes = if adapted {
                     match serde_json::to_vec(&body) {
                         Ok(body) => Bytes::from(body),
                         Err(_) => {
-                            return self.preflight_failed(
-                                event,
-                                ProviderFailure::InvalidRequest,
-                                false,
-                            );
+                            return self.preflight_failed(event, ProviderFailure::InvalidRequest);
                         }
                     }
                 } else {
@@ -398,9 +357,7 @@ impl Dispatch for Gateway {
                 cancel.clone(),
             ),
         };
-        let mut response = self
-            .observe_response(response, trial, event, started, openai)
-            .await;
+        let mut response = self.observe_response(response, trial, event, started).await;
         if adapted {
             response.headers_mut().insert(
                 "x-ccport-history-adapted",
@@ -411,11 +368,7 @@ impl Dispatch for Gateway {
             && path == "/v1/messages"
             && response.status().is_success()
         {
-            if entry.provider == ProviderId::Codex {
-                history.wrap_codex_messages_response(scope, response)
-            } else {
-                history.wrap_response(scope, response)
-            }
+            history.wrap_response(scope, response)
         } else {
             response
         }
@@ -428,11 +381,10 @@ impl Gateway {
         backend: &Backend,
         headers: &HeaderMap,
         glm_key: Option<&SecretString>,
-        codex: Option<[u8; 32]>,
     ) -> Option<[u8; 32]> {
         use secrecy::ExposeSecret;
         match backend {
-            Backend::Codex(_) => codex,
+            Backend::OpenAi { .. } => None,
             Backend::Glm(_, _) => {
                 Some(self.identity(ProviderId::Glm, glm_key?.expose_secret().as_bytes()))
             }
@@ -453,18 +405,13 @@ impl Gateway {
         }
     }
 
-    fn preflight_failed(
-        &self,
-        mut event: FailureEvent,
-        failure: ProviderFailure,
-        openai: bool,
-    ) -> Response {
+    fn preflight_failed(&self, mut event: FailureEvent, failure: ProviderFailure) -> Response {
         let mapping = failure.http_mapping();
         event.failure_code = mapping.code;
         event.stage = FailureStage::Preflight;
         event.http_status = Some(mapping.status);
         self.record(event);
-        failure_response(failure, openai)
+        failure_response(failure)
     }
 
     async fn observe_response(
@@ -473,20 +420,19 @@ impl Gateway {
         trial: Option<Trial>,
         mut event: FailureEvent,
         started: Instant,
-        openai: bool,
     ) -> Response {
         let status = response.status();
         let provider = event.provider;
         event.http_status = Some(status.as_u16());
         event.duration = started.elapsed();
-        let preserve = provider == ProviderId::Claude || openai;
+        let preserve = provider != ProviderId::Glm;
         let is_sse = response
             .headers()
             .get(http::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.split(';').next() == Some("text/event-stream"));
         let local = response.extensions().get::<LocalFailure>();
-        if is_sse && status.is_success() && !openai {
+        if is_sse && status.is_success() {
             if let Some(trial) = trial {
                 let (parts, body) = response.into_parts();
                 event.stage = FailureStage::PostSse;
@@ -534,7 +480,7 @@ impl Gateway {
                     }
                 }
             }
-            let mut normalized = failure_response(failure.clone(), false);
+            let mut normalized = failure_response(failure.clone());
             for name in ["retry-after", "x-should-retry"] {
                 if let Some(value) = parts.headers.get(name) {
                     normalized
@@ -547,7 +493,7 @@ impl Gateway {
             response
         };
         if let Some(trial) = trial {
-            trial.finish(if locally_generated {
+            trial.finish(if locally_generated && provider != ProviderId::OpenAi {
                 FailureDisposition::Terminal
             } else {
                 disposition(&failure)
@@ -562,21 +508,17 @@ impl Gateway {
 #[derive(Clone)]
 pub(crate) struct LocalFailure(pub(crate) ProviderFailure);
 
-pub(crate) fn failure_response(failure: ProviderFailure, openai: bool) -> Response {
+pub(crate) fn failure_response(failure: ProviderFailure) -> Response {
     let mapping = failure.http_mapping();
     let status = StatusCode::from_u16(mapping.status).unwrap_or(StatusCode::BAD_GATEWAY);
-    let mut response = if openai {
-        invalid(true, status, mapping.error_type, mapping.message)
-    } else {
-        (status, Json(failure.anthropic_error())).into_response()
-    };
+    let mut response = (status, Json(failure.anthropic_error())).into_response();
     if failure == ProviderFailure::ContextOverflow {
         let advice = crate::compat::compaction::ContextOverflow::RECOVERY_SENTINEL;
         response.headers_mut().insert(
             "x-ccport-context-recovery",
             http::HeaderValue::from_static(advice),
         );
-        if !openai {
+        {
             let payload = serde_json::json!({"type":"error", "error":{
                 "type":"invalid_request_error", "code":"context_overflow",
                 "message":"prompt is too long. Run /compact with the current model, then retry."

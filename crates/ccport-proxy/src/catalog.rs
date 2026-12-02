@@ -1,7 +1,3 @@
-#[path = "catalog/codex_remote.rs"]
-pub(crate) mod codex_remote;
-#[path = "catalog/effort.rs"]
-pub(crate) mod effort;
 #[path = "catalog/sources.rs"]
 pub(crate) mod sources;
 #[path = "catalog/wire.rs"]
@@ -17,8 +13,7 @@ use crate::{CredentialProfileId, EffortId, ProviderId, ProxyError, PublicModelId
 #[non_exhaustive]
 pub enum ModelLane {
     Native,
-    CodexResponsesLite,
-    CodexResponsesFull,
+    OpenAiResponses,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -87,8 +82,7 @@ pub enum ModelAvailability {
 pub enum ModelSource {
     BuiltIn,
     Profile,
-    CodexLocal,
-    CodexRemote,
+    OpenAiCache,
     GlmCapabilityTable,
 }
 
@@ -139,7 +133,8 @@ pub trait ModelResolver {
 #[derive(Clone)]
 pub struct CatalogSnapshot {
     generation: u64,
-    codex_identity: Option<[u8; 32]>,
+    openai_binding: Option<crate::OpenAiRegistrationBinding>,
+    display_names: BTreeMap<PublicModelId, String>,
     entries: Vec<ModelEntry>,
     routes: BTreeMap<String, usize>,
 }
@@ -160,7 +155,13 @@ impl CatalogSnapshot {
         mut entries: Vec<ModelEntry>,
         aliases: BTreeMap<String, PublicModelId>,
     ) -> Result<Self, ProxyError> {
-        entries.sort_unstable_by(|a, b| a.public_id.cmp(&b.public_id));
+        // Stable sort: OpenAI models arrive in server preference order.
+        entries.sort_by(|a, b| match a.provider.cmp(&b.provider) {
+            std::cmp::Ordering::Equal if a.provider != ProviderId::OpenAi => {
+                a.public_id.cmp(&b.public_id)
+            }
+            order => order,
+        });
         let mut positions = BTreeMap::new();
         let mut routes = BTreeMap::new();
         for (index, entry) in entries.iter().enumerate() {
@@ -196,8 +197,6 @@ impl CatalogSnapshot {
             }
         }
         for (role, candidates) in [
-            ("@codex/default", ["codex:gpt-6.2-sol", "codex:gpt-6-sol"]),
-            ("@codex/fast", ["codex:gpt-6-luna", "codex:gpt-5.6-luna"]),
             ("@glm/main", ["glm:glm-5.4", "glm:glm-5.3"]),
             ("@glm/subagent", ["glm:glm-5.3", "glm:glm-5.4"]),
             ("@glm/small", ["glm:glm-5-turbo", "glm:glm-4.7"]),
@@ -228,14 +227,16 @@ impl CatalogSnapshot {
         }
         Ok(Self {
             generation,
-            codex_identity: None,
+            openai_binding: None,
+            display_names: BTreeMap::new(),
             entries,
             routes,
         })
     }
 
     pub(crate) fn same_contents(&self, other: &Self) -> bool {
-        self.codex_identity == other.codex_identity
+        self.openai_binding == other.openai_binding
+            && self.display_names == other.display_names
             && self.routes == other.routes
             && self.entries.len() == other.entries.len()
             && self.entries.iter().zip(&other.entries).all(|(old, new)| {
@@ -252,20 +253,21 @@ impl CatalogSnapshot {
             })
     }
 
-    pub(crate) fn set_codex_identity(&mut self, identity: [u8; 32]) {
-        self.codex_identity = Some(identity);
+    pub(crate) fn set_openai_models(
+        &mut self,
+        binding: crate::OpenAiRegistrationBinding,
+        display_names: BTreeMap<PublicModelId, String>,
+    ) {
+        self.openai_binding = Some(binding);
+        self.display_names = display_names;
     }
 
-    pub(crate) fn codex_identity(&self) -> Option<[u8; 32]> {
-        self.codex_identity
+    pub(crate) fn openai_binding(&self) -> Option<&crate::OpenAiRegistrationBinding> {
+        self.openai_binding.as_ref()
     }
 
-    pub(crate) fn set_codex_default(&mut self, id: &PublicModelId) {
-        if id.provider() == ProviderId::Codex
-            && let Some(index) = self.routes.get(id.as_str()).copied()
-        {
-            self.routes.insert("@codex/default".to_owned(), index);
-        }
+    pub fn display_name(&self, id: &PublicModelId) -> Option<&str> {
+        self.display_names.get(id).map(String::as_str)
     }
 
     pub(crate) fn set_generation(&mut self, generation: u64) {

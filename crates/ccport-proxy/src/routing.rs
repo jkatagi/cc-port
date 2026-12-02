@@ -31,7 +31,6 @@ pub struct ProfileRoutingPolicy {
     pub aliases: BTreeMap<String, PublicModelId>,
     pub reasoning: ReasoningPortability,
     pub images: ImagePruning,
-    pub openai_surface: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -56,11 +55,6 @@ impl ProfileRoutingPolicy {
         {
             return Err(ProxyError::InvalidConfiguration(
                 "provider_binding_mismatch",
-            ));
-        }
-        if self.openai_surface && self.mode != RoutingMode::Single(ProviderId::Codex) {
-            return Err(ProxyError::InvalidConfiguration(
-                "openai_requires_codex_only",
             ));
         }
         if self.reasoning != ReasoningPortability::Off && self.mode != RoutingMode::Mixed {
@@ -93,7 +87,7 @@ pub(crate) fn validate_alias(alias: &str, target: &PublicModelId) -> Result<(), 
     {
         return Err(ProxyError::InvalidConfiguration("invalid_model_alias"));
     }
-    if (alias.starts_with("gpt-") && target.provider() != ProviderId::Codex)
+    if (alias.starts_with("gpt-") && target.provider() != ProviderId::OpenAi)
         || (alias.starts_with("glm-") && target.provider() != ProviderId::Glm)
     {
         return Err(ProxyError::InvalidConfiguration("alias_provider_mismatch"));

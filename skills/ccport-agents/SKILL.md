@@ -23,7 +23,7 @@ These offline checks display local settings; they are not intended to request or
 
 ### A. Use the four `mixed` slots
 
-Claude Code's built-in `Agent` tool supports four model-selection slots: `fable`, `opus`, `sonnet`, and `haiku`. It does not directly accept arbitrary model IDs. Check the actual assignment for each slot with `ccport models --profile mixed --json` and `ccport profiles show mixed --json`, then design the role, input scope, and output format to fit the assigned model (such as Codex, GLM, or Claude).
+Claude Code's built-in `Agent` tool supports four model-selection slots: `fable`, `opus`, `sonnet`, and `haiku`. It does not directly accept arbitrary model IDs. Check the actual assignment for each slot with `ccport models --profile mixed --json` and `ccport profiles show mixed --json`, then design the role, input scope, and output format to fit the assigned model (such as OpenAI, GLM, or Claude). The v2 default profile is `openai`; its source is `siwc`. Managed launch does not fetch OpenAI models implicitly: run `ccport models --profile openai --refresh` before first model selection, and refresh the relevant profile before selecting OpenAI in Mixed. Mixed examples use static GLM roles only as an initial fallback, with OpenAI selected dynamically when models are available.
 
 Only when necessary, and after obtaining user confirmation, update `[profiles.mixed.slots]` in `~/.config/cc-port/config.toml`. Check values against the available local model list. Do not bypass existing confirmation or permission requirements for enabling `mixed` or sharing data across providers.
 
@@ -44,7 +44,7 @@ Do not indent the beginning of the `tools:` line. Replace the example `sonnet` w
 
 ### B. Use vanilla Claude with `ccport mcp`
 
-You can keep the parent Claude Code session on a vanilla connection and delegate only individual tasks through `ccport_delegate`. Divide roles according to the work and delegate only tasks the user has confirmed. Use a standalone profile such as `codex` or `glm` for the delegate, with an optional `model`. `direct: true` is available only for GLM. `mixed` cannot be specified with `ccport_delegate`.
+You can keep the parent Claude Code session on a vanilla connection and delegate only individual tasks through `ccport_delegate`. Divide roles according to the work and delegate only tasks the user has confirmed. Use a standalone profile such as `openai` or `glm` for the delegate, with an optional `model`. Before selecting an OpenAI model, make sure the user has refreshed the selected profile catalog with `ccport models --profile <profile> --refresh`. SIWC (`openai` or a configured `mixed` profile) is allowed only through MCP managed execution (`ManagedLaunch`); standalone `ccport serve` rejects SIWC. MCP remains stdio-only, keeps normal permission checks, uses a session-specific ingress key, and never passes SIWC tokens to child processes. Account or registration changes invalidate prior MCP session IDs. These technical safeguards do not establish provider permission or approval. `direct: true` is available only for GLM. Always select a profile explicitly. A mixed profile also needs saved consent from a prior interactive launch.
 
 Respect MCP constraints:
 
@@ -65,8 +65,8 @@ tools: mcp__ccport__ccport_delegate
 ---
 
 Confirm the scope and destination before delegating, and pass only approved input.
-For example, set profile to codex and prompt to "Identify inconsistent terminology in the document provided."
-If direct GLM is selected, set profile to glm and direct to true.
+For example, set profile to glm and prompt to "Identify inconsistent terminology in the document provided."
+If using OpenAI SIWC, confirm the user explicitly selected the profile. If it is mixed, check that the user previously confirmed it in an interactive launch. If direct GLM is selected, set profile to glm and direct to true.
 Add model and cwd only when their values have been confirmed.
 For follow-up, use the same profile and cwd and provide the most recently returned session_id.
 Report only the key results to the user.

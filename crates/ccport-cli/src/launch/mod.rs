@@ -136,14 +136,13 @@ pub(crate) async fn run(
     // Confirm the mixed profile before starting the proxy or child process.
     if policy.mode == ccport_proxy::RoutingMode::Mixed {
         if execution.delegated() {
-            return Err(CliError::invalid(
-                "invalid_delegation_profile",
-                "Mixed profiles cannot be used for delegation",
-            ));
+            mixed::require_saved_consent(&app.paths.state, &policy)?;
+        } else {
+            mixed::confirm_for_launch(&app.paths.state, &policy, request.args.print)?;
         }
-        mixed::confirm_for_launch(&app.paths.state, &policy, request.args.print)?;
     }
     let mut signals = supervise::Signals::new()?;
+    let uses_chatgpt_plan = policy.allowed.contains(&ccport_proxy::ProviderId::OpenAi);
     let resolve = ResolveOptions {
         routing: policy.clone(),
     };
@@ -193,7 +192,7 @@ pub(crate) async fn run(
     }
     env::validate_custom_headers(app.env)?;
     let ingress = IngressKey::generate()?;
-    let config = ProxyConfig::new(policy.clone(), ingress.clone());
+    let config = ProxyConfig::for_managed_launch(policy.clone(), ingress.clone());
     let mut handle = tokio::select! {
         biased;
         signal = signals.next() => return Ok(Outcome::interrupted(signal)),
@@ -217,10 +216,16 @@ pub(crate) async fn run(
             Connection::Gateway {
                 addr: handle.addr(),
                 ingress: &ingress,
+                uses_claude: policy.allowed.contains(&ccport_proxy::ProviderId::Claude),
             },
             execution.delegated(),
             request.delegation_policy,
         )?;
+        if uses_chatgpt_plan {
+            eprintln!(
+                "ccport: Using ChatGPT plan — Manage usage: https://chatgpt.com/settings/usage"
+            );
+        }
         let secret = execution
             .delegated()
             .then(|| SecretString::from(ingress.expose_secret().to_owned()));
@@ -279,6 +284,7 @@ enum Connection<'a> {
     Gateway {
         addr: std::net::SocketAddr,
         ingress: &'a IngressKey,
+        uses_claude: bool,
     },
     Direct(&'a GlmDirectSpec),
 }
@@ -348,8 +354,12 @@ fn build_command(
         ]);
     }
     match connection {
-        Connection::Gateway { addr, ingress } => {
-            env::gateway(app.env, &mut child_env, addr, ingress)?;
+        Connection::Gateway {
+            addr,
+            ingress,
+            uses_claude,
+        } => {
+            env::gateway(app.env, &mut child_env, addr, ingress, uses_claude)?;
             if let Some(append) = append {
                 args.push(append.into_argv());
             }
@@ -466,13 +476,13 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
         let bin = home.join("claude");
-        fs::write(&bin, "#!/bin/sh\n[ \"$1\" = -p ] && [ \"$2\" = 'prompt with spaces' ] && [ \"$CLAUDE_CONFIG_DIR\" = \"$HOME/.config/cc-port/claude/profiles/codex\" ] && [ -z \"$ANTHROPIC_API_KEY\" ] || exit 9\n").unwrap();
+        fs::write(&bin, "#!/bin/sh\n[ \"$1\" = -p ] && [ \"$2\" = 'prompt with spaces' ] && [ \"$CLAUDE_CONFIG_DIR\" = \"$HOME/.config/cc-port/claude/profiles/openai\" ] && [ -z \"$ANTHROPIC_API_KEY\" ] || exit 9\n").unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
         let environment = Environment::fixture(&[
             ("HOME", home.as_os_str()),
             ("ANTHROPIC_API_KEY", OsStr::new("fake-secret")),
-            ("CCPORT_MODEL", OsStr::new("codex:gpt-fixture")),
-            ("CCPORT_SMALL_MODEL", OsStr::new("codex:gpt-fixture")),
+            ("CCPORT_MODEL", OsStr::new("openai:gpt-fixture")),
+            ("CCPORT_SMALL_MODEL", OsStr::new("openai:gpt-fixture")),
         ]);
         let paths = Paths::resolve(&environment, home.to_owned()).unwrap();
         let config = config::load(&paths.config).unwrap().config;
@@ -495,8 +505,8 @@ mod tests {
         .unwrap();
         let plan =
             LaunchPlan::new(bin, &paths.claude_root, &policy, &snapshot, &options, args).unwrap();
-        assert_eq!(plan.models.main, "codex:gpt-fixture");
-        assert_eq!(plan.models.small, "codex:gpt-fixture");
+        assert_eq!(plan.models.main, "openai:gpt-fixture");
+        assert_eq!(plan.models.small, "openai:gpt-fixture");
         assert_eq!(plan.models.subagent, None);
         assert_eq!(plan.models.fallback, None);
         assert_eq!(plan.models.effort, None);

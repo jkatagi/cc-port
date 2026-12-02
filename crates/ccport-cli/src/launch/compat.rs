@@ -30,16 +30,28 @@ pub(crate) fn resolve(
     args: &ClaudeArgs,
 ) -> Result<ModelPlan> {
     let resolve = |id: &str| -> Result<&ModelEntry> {
+        let usable = |entry: &ModelEntry| {
+            policy.allowed.contains(&entry.provider)
+                && policy.bindings.get(&entry.provider) == Some(&entry.credential_profile)
+                && entry.availability != ModelAvailability::Unavailable
+        };
+        if id == "auto" {
+            return catalog.entries().iter().find(|entry| {
+                entry.provider == ccport_proxy::ProviderId::OpenAi
+                    && entry.visibility == ModelVisibility::Listed
+                    && usable(entry)
+            }).ok_or_else(|| CliError::invalid(
+                "no_openai_models",
+                "No eligible OpenAI model is available. Sign in with ChatGPT and refresh the model list with ccport models --refresh",
+            ));
+        }
         let entry = catalog.resolve(id).map_err(|_| {
             CliError::invalid(
                 "unknown_model",
                 "The selected slot’s model is not in the local catalog",
             )
         })?;
-        if !policy.allowed.contains(&entry.provider)
-            || policy.bindings.get(&entry.provider) != Some(&entry.credential_profile)
-            || entry.availability == ModelAvailability::Unavailable
-        {
+        if !usable(entry) {
             return Err(CliError::invalid(
                 "model_not_available",
                 "The model is not available on the selected profile’s route",
@@ -214,8 +226,8 @@ mod tests {
         let profile = loaded.config.get("mixed").unwrap();
         let policy = profile.policy("mixed").unwrap();
         let entries = [
-            ("codex:gpt-6.2-sol", 300_000, 40_000, true),
-            ("codex:gpt-6-luna", 250_000, 30_000, true),
+            ("openai:gpt-6.2-sol", 300_000, 40_000, true),
+            ("openai:gpt-6-luna", 250_000, 30_000, true),
             ("claude-opus-5-5", 200_000, 32_000, true),
             ("glm:glm-5-turbo", 90_000, 25_000, false),
         ]
@@ -257,7 +269,11 @@ mod tests {
         let mut options = ResolvedLaunch {
             mode: LaunchMode::Proxy,
             config_mode: ConfigMode::Isolated,
-            slots: profile.slots().clone(),
+            slots: crate::profile::Slots {
+                main: "auto".into(),
+                small: "openai:gpt-6-luna".into(),
+                ..profile.slots().clone()
+            },
             effort: Some("high".to_owned()),
             context: None,
             compact: None,
@@ -265,6 +281,7 @@ mod tests {
         };
         let args = argv::inspect(vec![], root.path(), false).unwrap();
         let plan = resolve(&policy, &catalog, &options, &args).unwrap();
+        assert_eq!(plan.main, "openai:gpt-6.2-sol");
         assert_eq!(plan.fable, plan.main);
         assert_eq!(plan.opus, plan.main);
         assert_eq!(plan.sonnet, plan.main);

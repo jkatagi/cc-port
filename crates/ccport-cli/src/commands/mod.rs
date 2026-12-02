@@ -12,8 +12,8 @@ use std::{path::Path, sync::Arc};
 
 use ccport_proxy::{
     AuthAction, AuthObserver, CatalogSnapshot, CredentialProfileId, CredentialStatus,
-    DiagnosticReport, ProbeReport, ProbeRequest, ProfileRoutingPolicy, ProxyError, ProxyRuntime,
-    ResolveOptions, ShutdownSignal,
+    DiagnosticReport, LogoutOptions, LogoutOutcome, ProbeReport, ProbeRequest,
+    ProfileRoutingPolicy, ProxyError, ProxyRuntime, ResolveOptions, ShutdownSignal,
 };
 
 pub(crate) trait LocalRuntime {
@@ -40,7 +40,8 @@ pub(crate) trait LocalRuntime {
     async fn auth_logout(
         &self,
         profile: &CredentialProfileId,
-    ) -> std::result::Result<CredentialStatus, ProxyError>;
+        options: LogoutOptions,
+    ) -> std::result::Result<LogoutOutcome, ProxyError>;
     async fn diagnose(
         &self,
         routing: &ProfileRoutingPolicy,
@@ -81,8 +82,9 @@ impl LocalRuntime for ProxyRuntime {
     async fn auth_logout(
         &self,
         profile: &CredentialProfileId,
-    ) -> std::result::Result<CredentialStatus, ProxyError> {
-        self.auth_logout(profile).await
+        options: LogoutOptions,
+    ) -> std::result::Result<LogoutOutcome, ProxyError> {
+        self.auth_logout(profile, options).await
     }
     async fn diagnose(
         &self,
@@ -128,20 +130,20 @@ pub(crate) mod fixture {
             if self.fail {
                 return Err(ProxyError::not_implemented("fixture-secret"));
             }
-            let id = options.routing.bindings.get(&ProviderId::Codex).unwrap();
+            let id = options.routing.bindings.get(&ProviderId::OpenAi).unwrap();
             Ok(Arc::new(CatalogSnapshot::new(
                 11,
                 [
-                    ("codex:gpt-fixture", ModelVisibility::Listed),
-                    ("codex:gpt-hidden", ModelVisibility::Hidden),
+                    ("openai:gpt-fixture", ModelVisibility::Listed),
+                    ("openai:gpt-hidden", ModelVisibility::Hidden),
                 ]
                 .into_iter()
                 .map(|(model, visibility)| ModelEntry {
                     public_id: model.parse().unwrap(),
-                    provider: ProviderId::Codex,
-                    upstream_id: model.trim_start_matches("codex:").into(),
+                    provider: ProviderId::OpenAi,
+                    upstream_id: model.trim_start_matches("openai:").into(),
                     credential_profile: id.clone(),
-                    lane: ModelLane::CodexResponsesLite,
+                    lane: ModelLane::Native,
                     service_tier: None,
                     capabilities: ModelCapabilities {
                         max_context_tokens: std::num::NonZeroU32::new(200_000),
@@ -196,11 +198,16 @@ pub(crate) mod fixture {
             }
             Ok(CredentialStatus {
                 profile: profile.clone(),
-                provider: ProviderId::Codex,
-                mode: CredentialMode::CodexCliReadOnly,
+                provider: ProviderId::OpenAi,
+                mode: CredentialMode::Owned(ccport_proxy::OwnedBackend::File),
                 state: self.credential,
                 expires_at: None,
                 code: None,
+                client_registered: Some(true),
+                granted_scopes_present: Some(true),
+                chatgpt_tokens_use_direct: Some(true),
+                resource_invoke_granted: Some(true),
+                last_observed_at: None,
             })
         }
 
@@ -217,8 +224,15 @@ pub(crate) mod fixture {
         async fn auth_logout(
             &self,
             profile: &CredentialProfileId,
-        ) -> Result<CredentialStatus, ProxyError> {
-            self.auth_status(profile).await
+            _options: LogoutOptions,
+        ) -> Result<LogoutOutcome, ProxyError> {
+            self.auth_status(profile).await?;
+            Ok(LogoutOutcome {
+                remote_revoked: true,
+                local_session_cleared: true,
+                registration_forgotten: false,
+                already_signed_out: false,
+            })
         }
 
         async fn diagnose(
@@ -273,7 +287,12 @@ pub(crate) mod fixture {
         ]);
         let paths = Paths::resolve(&env, temp.path().to_owned()).unwrap();
         let loaded = config::load(&paths.config).unwrap();
-        let policy = loaded.config.get("codex").unwrap().policy("codex").unwrap();
+        let policy = loaded
+            .config
+            .get("openai")
+            .unwrap()
+            .policy("openai")
+            .unwrap();
         let app = App {
             env: &env,
             paths: &paths,
@@ -325,7 +344,7 @@ pub(crate) mod fixture {
                 .any(|check| check["status"] == "skipped")
         );
         assert_eq!(doc["models"].as_array().unwrap().len(), 1);
-        assert_eq!(doc["models"][0]["id"], "codex:gpt-fixture");
+        assert_eq!(doc["models"][0]["id"], "openai:gpt-fixture");
         for (fake, exit) in [(&ready, 0), (&missing, 2), (&unavailable, 1)] {
             check(
                 super::doctor::run(&app, fake, &policy, false, false, true)

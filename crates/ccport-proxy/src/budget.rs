@@ -5,9 +5,9 @@ use futures_util::{StreamExt, stream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
-pub(crate) struct CodexBudget(Option<Arc<Semaphore>>);
+pub(crate) struct OpenAiBudget(Option<Arc<Semaphore>>);
 
-impl CodexBudget {
+impl OpenAiBudget {
     pub(crate) fn new(limit: usize) -> Self {
         Self((limit > 0).then(|| Arc::new(Semaphore::new(limit))))
     }
@@ -58,7 +58,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn default_eight_queue_timeout_and_unlimited() {
         let cancel = CancellationToken::new();
-        let default = CodexBudget::new(crate::CodexRuntimeOptions::default().max_concurrent);
+        let default = OpenAiBudget::new(crate::OpenAiRuntimeOptions::default().max_concurrent);
         let mut leases = Vec::new();
         for _ in 0..8 {
             leases.push(default.acquire(&cancel).await.unwrap().unwrap());
@@ -66,7 +66,7 @@ mod tests {
         assert!(default.acquire(&cancel).await.is_err());
         leases.pop();
         assert!(default.acquire(&cancel).await.unwrap().is_some());
-        let infinite = CodexBudget::new(0);
+        let infinite = OpenAiBudget::new(0);
         for _ in 0..128 {
             assert!(infinite.acquire(&cancel).await.unwrap().is_none());
         }

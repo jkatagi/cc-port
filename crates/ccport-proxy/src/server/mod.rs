@@ -44,7 +44,6 @@ struct AppState {
     health: Arc<std::sync::RwLock<HealthInfo>>,
     draining: Arc<AtomicBool>,
     forced: CancellationToken,
-    openai_surface: bool,
     dispatch: Arc<dyn Dispatch>,
 }
 
@@ -119,7 +118,6 @@ pub fn start(
     listener: TcpListener,
     ingress: IngressKey,
     health: HealthInfo,
-    openai_surface: bool,
     dispatch: Arc<dyn Dispatch>,
 ) -> Result<ServerHandle, ProxyError> {
     let port = listener
@@ -137,7 +135,6 @@ pub fn start(
         health: Arc::clone(&health),
         draining: Arc::clone(&draining),
         forced: forced.clone(),
-        openai_surface,
         dispatch: dispatch.clone(),
     };
     let app = Router::new()
@@ -210,7 +207,6 @@ async fn handle_request(State(state): State<AppState>, request: Request<Body>) -
     let expected_method = match path.as_str() {
         "/v1/models" => Method::GET,
         "/v1/messages" | "/v1/messages/count_tokens" => Method::POST,
-        "/v1/chat/completions" | "/v1/responses" if state.openai_surface => Method::POST,
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     if request.method() != expected_method {
@@ -218,10 +214,7 @@ async fn handle_request(State(state): State<AppState>, request: Request<Body>) -
     }
 
     let too_large = || {
-        crate::gateway::failure_response(
-            crate::compat::errors::ProviderFailure::InboundTooLarge,
-            matches!(path.as_str(), "/v1/responses" | "/v1/chat/completions"),
-        )
+        crate::gateway::failure_response(crate::compat::errors::ProviderFailure::InboundTooLarge)
     };
     let content_length = match request_content_length(request.headers()) {
         Ok(length) => length,

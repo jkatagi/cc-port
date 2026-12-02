@@ -208,10 +208,7 @@ impl CredentialCache {
 mod tests {
     use super::*;
     use secrecy::{ExposeSecret, SecretString};
-    use std::{
-        sync::atomic::{AtomicUsize, Ordering},
-        time::SystemTime,
-    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[derive(Default)]
     struct MockStore {
@@ -253,12 +250,7 @@ mod tests {
         CredentialProfileId::new("test").unwrap()
     }
     fn value(access: &str) -> CredentialValue {
-        CredentialValue::Codex {
-            access: SecretString::from(access.to_owned()),
-            refresh: SecretString::from(String::new()),
-            account_id: None,
-            expires_at: SystemTime::now(),
-        }
+        CredentialValue::Glm(SecretString::from(access.to_owned()))
     }
 
     #[tokio::test]
@@ -267,11 +259,11 @@ mod tests {
         let store = Arc::new(MockStore::default());
         let first = Arc::new(
             CredentialCache::new(store.clone(), profile())
-                .with_process_lock(temp.path().join("credentials"), "codex"),
+                .with_process_lock(temp.path().join("credentials"), "glm"),
         );
         let second = Arc::new(
             CredentialCache::new(store, profile())
-                .with_process_lock(temp.path().join("credentials"), "codex"),
+                .with_process_lock(temp.path().join("credentials"), "glm"),
         );
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
@@ -334,8 +326,8 @@ mod tests {
         ));
         // Do not return the previous value after a failed reload; fetch persistent state on the next load.
         let loaded = cache.load().await.unwrap().unwrap();
-        let CredentialValue::Codex { access, .. } = loaded.value else {
-            panic!("Codex value expected");
+        let CredentialValue::Glm(access) = loaded.value else {
+            panic!("GLM value expected");
         };
         assert_eq!(access.expose_secret(), "new");
     }

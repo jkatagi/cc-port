@@ -59,8 +59,9 @@ impl<'a> Page<'a> {
         let limit = self.limit.unwrap_or(PAGE_SIZE);
         let find = |id: &str| {
             entries
-                .binary_search_by(|entry| entry.public_id.as_str().cmp(id))
-                .map_err(|_| "cursor is not in the current model list")
+                .iter()
+                .position(|entry| entry.public_id.as_str() == id)
+                .ok_or("cursor is not in the current model list")
         };
         let (start, end, more) = if let Some(before) = &self.before {
             let end = find(before)?;
@@ -100,12 +101,12 @@ pub(crate) fn list(snapshot: &CatalogSnapshot, query: Option<&str>) -> Response 
         "first_id": entries.first().map(|entry| entry.public_id.as_str()),
         "last_id": entries.last().map(|entry| entry.public_id.as_str()),
         "has_more": has_more,
-        "data": entries.into_iter().map(model_json).collect::<Vec<_>>(),
+        "data": entries.into_iter().map(|entry| model_json(entry, snapshot.display_name(&entry.public_id))).collect::<Vec<_>>(),
     }))
     .into_response()
 }
 
-fn model_json(entry: &ModelEntry) -> Value {
+fn model_json(entry: &ModelEntry, name: Option<&str>) -> Value {
     let (source, freshness) = match (entry.source, entry.freshness) {
         (source, Freshness::BuiltIn) => (source_name(source), json!({"state":"built_in"})),
         (source, Freshness::Fresh { age }) => (
@@ -119,8 +120,8 @@ fn model_json(entry: &ModelEntry) -> Value {
     };
     let mut value = json!({
         "id": entry.public_id.as_str(), "type": "model", "object": "model",
-        "display_name": entry.upstream_id, "provider": entry.provider.as_str(),
-        "owned_by": match entry.provider { ProviderId::Claude => "anthropic", ProviderId::Codex => "openai", ProviderId::Glm => "z.ai" },
+        "display_name": name.unwrap_or(&entry.upstream_id), "provider": entry.provider.as_str(),
+        "owned_by": match entry.provider { ProviderId::Claude => "anthropic", ProviderId::OpenAi => "openai", ProviderId::Glm => "z.ai" },
         "created_at": "1970-01-01T00:00:00Z", "max_input_tokens": entry.capabilities.max_input_tokens,
         "max_tokens": entry.capabilities.max_output_tokens, "capabilities": null,
         "source": source, "freshness": freshness,
@@ -155,8 +156,7 @@ fn source_name(source: ModelSource) -> &'static str {
     match source {
         ModelSource::BuiltIn => "built_in",
         ModelSource::Profile => "profile",
-        ModelSource::CodexLocal => "codex_local",
-        ModelSource::CodexRemote => "codex_remote",
+        ModelSource::OpenAiCache => "openai_cache",
         ModelSource::GlmCapabilityTable => "glm_capability_table",
     }
 }

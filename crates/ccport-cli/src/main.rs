@@ -191,14 +191,13 @@ fn run(command: Command) -> Result<Response> {
                     provider,
                     source,
                     profile,
-                    device,
                     stdin,
                 },
         } => {
-            if (device && provider != ProviderId::Codex) || (stdin && provider != ProviderId::Glm) {
+            if stdin && provider != ProviderId::Glm {
                 return Err(CliError::invalid(
                     "invalid_auth_input_mode",
-                    "--device is only for Codex, and --stdin is only for GLM",
+                    "--stdin is only for GLM",
                 ));
             }
             let loaded = config::load(app.config_file())?;
@@ -210,7 +209,7 @@ fn run(command: Command) -> Result<Response> {
                 Some(name),
                 source.map(|source| (provider, source)),
             )?;
-            async_supervised(auth::login(&runtime, &policy, provider, device, stdin))
+            async_supervised(auth::login(&runtime, &policy, provider, stdin))
         }
         Command::Auth {
             command:
@@ -218,8 +217,15 @@ fn run(command: Command) -> Result<Response> {
                     provider,
                     source,
                     profile,
+                    forget_registration,
                 },
         } => {
+            if forget_registration && provider != ProviderId::OpenAi {
+                return Err(CliError::invalid(
+                    "invalid_forget_registration",
+                    "--forget-registration is only for Sign in with ChatGPT",
+                ));
+            }
             let loaded = config::load(app.config_file())?;
             let (name, selected) = profile::select(&loaded.config, app.env, profile.as_deref())?;
             selected.require_writable_auth(&loaded.config, provider, source)?;
@@ -229,7 +235,12 @@ fn run(command: Command) -> Result<Response> {
                 Some(name),
                 source.map(|source| (provider, source)),
             )?;
-            async_local(auth::logout(&runtime, &policy, provider))
+            let operation = auth::logout(&runtime, &policy, provider, forget_registration);
+            if provider == ProviderId::OpenAi {
+                async_supervised(operation)
+            } else {
+                async_local(operation)
+            }
         }
         Command::Serve {
             profile,
@@ -238,6 +249,7 @@ fn run(command: Command) -> Result<Response> {
         } => {
             let loaded = config::load(app.config_file())?;
             let (name, selected) = profile::select(&loaded.config, app.env, profile.as_deref())?;
+            serve::validate_profile(&selected.policy(name)?)?;
             if selected.launch_mode() == profile::LaunchMode::Direct {
                 return Err(CliError::invalid(
                     "invalid_serve_profile",

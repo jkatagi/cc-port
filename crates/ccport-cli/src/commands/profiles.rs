@@ -16,23 +16,12 @@ const AGENTS_HINT: &str =
 pub(crate) fn run(app: &App<'_>, command: Profiles) -> Result<Response> {
     let path = app.config_file();
     match command {
-        Profiles::Init { from_bash: false } => {
+        Profiles::Init => {
             config::initialize(path)?;
             Ok(Response::display(
                 false,
                 json!(null),
                 format!("Created configuration with the default profile.\n{AGENTS_HINT}"),
-                0,
-            ))
-        }
-        Profiles::Init { from_bash: true } => {
-            profile::initialize_from_bash(path, app.env, &app.paths.cwd)?;
-            Ok(Response::display(
-                false,
-                json!(null),
-                format!(
-                    "Imported supported environment variables from the public Bash version. Conversations, credentials, and existing settings were not changed.\n{AGENTS_HINT}"
-                ),
                 0,
             ))
         }
@@ -72,7 +61,15 @@ pub(crate) fn run(app: &App<'_>, command: Profiles) -> Result<Response> {
                 .collect();
             let mut text = format!(
                 "Profile: {name}\nProviders: {}\nIsolated config directory: {}\n",
-                providers.join(", "),
+                providers
+                    .iter()
+                    .map(|&name| if name == "openai" {
+                        "OpenAI (Sign in with ChatGPT)"
+                    } else {
+                        name
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", "),
                 profile_dir.display()
             );
             for (slot, model) in selected.slots().named() {

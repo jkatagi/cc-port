@@ -1,7 +1,7 @@
 pub(crate) mod cache;
 pub(crate) mod storage;
 
-use std::{fmt, path::PathBuf, time::SystemTime};
+use std::{collections::BTreeSet, fmt, path::PathBuf, time::SystemTime};
 
 use secrecy::{ExposeSecret, SecretString};
 use thiserror::Error;
@@ -18,7 +18,6 @@ pub enum OwnedBackend {
 #[non_exhaustive]
 pub enum CredentialMode {
     Owned(OwnedBackend),
-    CodexCliReadOnly,
     OpenCodeGlmReadOnly,
     EphemeralGlm,
     ClaudeClient,
@@ -27,7 +26,6 @@ pub enum CredentialMode {
 #[derive(Clone)]
 pub enum CredentialSource {
     Owned { backend: OwnedBackend },
-    CodexCliReadOnly { auth_file: PathBuf },
     OpenCodeGlmReadOnly { auth_file: PathBuf },
     EphemeralGlm { key: Option<SecretString> },
     ClaudeClient,
@@ -46,7 +44,6 @@ impl CredentialSource {
     pub const fn mode(&self) -> CredentialMode {
         match self {
             Self::Owned { backend } => CredentialMode::Owned(*backend),
-            Self::CodexCliReadOnly { .. } => CredentialMode::CodexCliReadOnly,
             Self::OpenCodeGlmReadOnly { .. } => CredentialMode::OpenCodeGlmReadOnly,
             Self::EphemeralGlm { .. } => CredentialMode::EphemeralGlm,
             Self::ClaudeClient => CredentialMode::ClaudeClient,
@@ -55,10 +52,9 @@ impl CredentialSource {
 
     pub(crate) fn validate(&self, provider: ProviderId) -> Result<(), ProxyError> {
         match (self, provider) {
-            (Self::Owned { .. }, ProviderId::Codex | ProviderId::Glm)
+            (Self::Owned { .. }, ProviderId::OpenAi | ProviderId::Glm)
             | (Self::ClaudeClient, ProviderId::Claude) => Ok(()),
-            (Self::CodexCliReadOnly { auth_file }, ProviderId::Codex)
-            | (Self::OpenCodeGlmReadOnly { auth_file }, ProviderId::Glm) => {
+            (Self::OpenCodeGlmReadOnly { auth_file }, ProviderId::Glm) => {
                 if auth_file.is_absolute() {
                     Ok(())
                 } else {
@@ -105,16 +101,30 @@ pub struct CredentialRevision(pub u64);
 
 #[derive(Clone)]
 pub enum CredentialValue {
-    Codex {
-        access: SecretString,
-        refresh: SecretString,
-        account_id: Option<String>,
-        expires_at: SystemTime,
-    },
+    OpenAiSiwc { credential: SiwcCredential },
     Glm(SecretString),
 }
 
 impl fmt::Debug for CredentialValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+#[derive(Clone)]
+pub struct SiwcCredential {
+    pub(crate) client_id: String,
+    pub(crate) sub_digest: String,
+    pub(crate) issuer: String,
+    pub(crate) access: SecretString,
+    pub(crate) refresh: Option<SecretString>,
+    pub(crate) expires_at: SystemTime,
+    pub(crate) granted_scopes: Option<BTreeSet<String>>,
+    pub(crate) observed_at: SystemTime,
+    pub(crate) revision: u64,
+}
+
+impl fmt::Debug for SiwcCredential {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("<redacted>")
     }
@@ -169,42 +179,49 @@ pub struct CredentialStatus {
     pub state: CredentialState,
     pub expires_at: Option<SystemTime>,
     pub code: Option<&'static str>,
+    pub client_registered: Option<bool>,
+    pub granted_scopes_present: Option<bool>,
+    pub chatgpt_tokens_use_direct: Option<bool>,
+    pub resource_invoke_granted: Option<bool>,
+    pub last_observed_at: Option<SystemTime>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LogoutOptions {
+    pub forget_registration: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LogoutOutcome {
+    pub remote_revoked: bool,
+    pub local_session_cleared: bool,
+    pub registration_forgotten: bool,
+    pub already_signed_out: bool,
 }
 
 pub enum AuthAction {
-    CodexBrowser,
-    CodexDevice,
+    OpenAiSiwcBrowser,
     GlmApiKey(SecretString),
 }
 
 impl fmt::Debug for AuthAction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::CodexBrowser => "CodexBrowser",
-            Self::CodexDevice => "CodexDevice",
+            Self::OpenAiSiwcBrowser => "OpenAiSiwcBrowser",
             Self::GlmApiKey(_) => "GlmApiKey(<redacted>)",
         })
     }
 }
 
 pub enum AuthEvent {
-    Browser {
-        url: SecretString,
-    },
-    Device {
-        verification_uri: SecretString,
-        user_code: SecretString,
-    },
-    Progress {
-        code: &'static str,
-    },
+    Browser { url: SecretString },
+    Progress { code: &'static str },
 }
 
 impl fmt::Debug for AuthEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Browser { .. } => f.write_str("Browser(<redacted>)"),
-            Self::Device { .. } => f.write_str("Device(<redacted>)"),
             Self::Progress { code } => f.debug_struct("Progress").field("code", code).finish(),
         }
     }

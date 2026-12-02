@@ -102,7 +102,6 @@ async fn health_is_public_low_information_and_draining_is_observable() {
         listener,
         IngressKey::generate().unwrap(),
         test_health(),
-        false,
         dispatch,
     )
     .unwrap();
@@ -125,7 +124,7 @@ async fn ingress_is_required_and_removed_before_dispatch() {
     });
     let ingress = IngressKey::generate().unwrap();
     let key = ingress.expose_secret().to_owned();
-    let server = start(listener, ingress, test_health(), false, dispatch.clone()).unwrap();
+    let server = start(listener, ingress, test_health(), dispatch.clone()).unwrap();
     assert!(
         request(address, "/v1/messages", &[("x-ccport-key", "wrong")])
             .await
@@ -148,7 +147,7 @@ async fn rejects_untrusted_host_origin_and_openai_routes_when_disabled() {
     let address = listener.local_addr().unwrap();
     let ingress = IngressKey::generate().unwrap();
     let key = ingress.expose_secret().to_owned();
-    let server = start(listener, ingress, test_health(), false, dispatch.clone()).unwrap();
+    let server = start(listener, ingress, test_health(), dispatch.clone()).unwrap();
 
     let mut stream = TcpStream::connect(address).await.unwrap();
     stream.write_all(format!(
@@ -194,7 +193,7 @@ async fn forced_shutdown_cancels_dispatch_and_drops_its_future() {
         started: std::sync::Mutex::new(Some(started_tx)),
         dropped: Arc::clone(&dropped),
     });
-    let mut server = start(listener, ingress, test_health(), false, dispatch).unwrap();
+    let mut server = start(listener, ingress, test_health(), dispatch).unwrap();
     let mut stream = TcpStream::connect(address).await.unwrap();
     stream.write_all(format!(
         "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nx-ccport-key: {key}\r\nContent-Length: 0\r\n\r\n",
@@ -229,7 +228,6 @@ async fn chunked_oversize_and_draining_have_expected_http_status() {
         health: Arc::new(std::sync::RwLock::new(test_health())),
         draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         forced: CancellationToken::new(),
-        openai_surface: false,
         dispatch: dispatch.clone(),
     };
     let chunk = Bytes::from(vec![0_u8; 1024 * 1024]);

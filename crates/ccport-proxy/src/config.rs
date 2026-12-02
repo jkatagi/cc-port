@@ -22,83 +22,16 @@ pub const DEFAULT_LISTEN_ADDR: SocketAddr =
 pub struct StatePaths {
     pub state_dir: PathBuf,
     pub diagnostics_dir: PathBuf,
-    pub codex_models_cache: Option<PathBuf>,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum CodexTransport {
-    Http,
-    WebSocket,
-    #[default]
-    Auto,
-}
-
-impl CodexTransport {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Http => "http",
-            Self::WebSocket => "websocket",
-            Self::Auto => "auto",
-        }
-    }
-}
-
-/// Explicit options for Codex only. The caller is responsible for resolving environment variables.
-#[derive(Clone, Copy, Debug)]
-pub struct CodexFeatures {
-    pub transport: CodexTransport,
-    pub full_lane: bool,
-    pub continuation: bool,
-    pub server_compaction: bool,
-    pub request_compression: bool,
-}
-
-impl Default for CodexFeatures {
-    fn default() -> Self {
-        Self {
-            transport: CodexTransport::Auto,
-            full_lane: false,
-            continuation: true,
-            server_compaction: false,
-            request_compression: false,
-        }
-    }
-}
-
-// Referenced by the upstream compatibility adapter. Do not read environment variables or home settings implicitly.
-pub(crate) fn codex_model() -> Option<String> {
-    None
-}
-pub(crate) fn codex_effort() -> Option<String> {
-    None
-}
-pub(crate) fn codex_service_tier() -> Option<String> {
-    None
-}
-pub(crate) fn codex_reasoning_summary() -> Option<String> {
-    None
-}
-pub(crate) fn codex_originator(value: &str) -> String {
-    value.to_owned()
-}
-pub(crate) fn codex_user_agent(value: &str) -> String {
-    value.to_owned()
 }
 
 #[derive(Clone, Debug)]
-pub struct CodexRuntimeOptions {
+pub struct OpenAiRuntimeOptions {
     pub max_concurrent: usize,
-    pub protocol_version: String,
-    pub remote_discovery: bool,
 }
 
-impl Default for CodexRuntimeOptions {
+impl Default for OpenAiRuntimeOptions {
     fn default() -> Self {
-        Self {
-            max_concurrent: 8,
-            protocol_version: "0.173.0".into(),
-            remote_discovery: true,
-        }
+        Self { max_concurrent: 8 }
     }
 }
 
@@ -125,7 +58,7 @@ impl Default for DiagnosticsPolicy {
 pub struct RuntimeConfig {
     pub paths: StatePaths,
     pub credentials: Vec<CredentialBinding>,
-    pub codex: CodexRuntimeOptions,
+    pub openai: OpenAiRuntimeOptions,
     pub diagnostics: DiagnosticsPolicy,
 }
 
@@ -134,35 +67,18 @@ impl RuntimeConfig {
         Self {
             paths,
             credentials: Vec::new(),
-            codex: CodexRuntimeOptions::default(),
+            openai: OpenAiRuntimeOptions::default(),
             diagnostics: DiagnosticsPolicy::default(),
         }
     }
 
     pub fn validate(&self) -> Result<(), ProxyError> {
-        if !self.paths.state_dir.is_absolute()
-            || !self.paths.diagnostics_dir.is_absolute()
-            || self
-                .paths
-                .codex_models_cache
-                .as_ref()
-                .is_some_and(|p| !p.is_absolute())
-        {
+        if !self.paths.state_dir.is_absolute() || !self.paths.diagnostics_dir.is_absolute() {
             return Err(ProxyError::InvalidConfiguration("relative_state_path"));
         }
-        if self.codex.max_concurrent > tokio::sync::Semaphore::MAX_PERMITS {
+        if self.openai.max_concurrent > tokio::sync::Semaphore::MAX_PERMITS {
             return Err(ProxyError::InvalidConfiguration(
-                "codex_concurrency_too_large",
-            ));
-        }
-        let pin = &self.codex.protocol_version;
-        if pin.split('.').count() != 3
-            || pin.split('.').any(|part| {
-                part.is_empty() || part.len() > 5 || !part.bytes().all(|byte| byte.is_ascii_digit())
-            })
-        {
-            return Err(ProxyError::InvalidConfiguration(
-                "invalid_codex_protocol_version",
+                "openai_concurrency_too_large",
             ));
         }
         if self.diagnostics.max_dump_bytes == 0
@@ -240,19 +156,41 @@ impl fmt::Debug for IngressKey {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ExecutionSurface {
+    ManagedLaunch,
+    #[default]
+    StandaloneServe,
+}
+
 #[derive(Debug)]
 pub struct ProxyConfig {
     pub bind: ListenSpec,
     pub ingress: IngressKey,
     pub routing: ProfileRoutingPolicy,
+    pub surface: ExecutionSurface,
 }
 
 impl ProxyConfig {
     pub fn new(routing: ProfileRoutingPolicy, ingress: IngressKey) -> Self {
+        Self::for_standalone_serve(routing, ingress)
+    }
+
+    pub fn for_managed_launch(routing: ProfileRoutingPolicy, ingress: IngressKey) -> Self {
         Self {
             bind: ListenSpec::default(),
             ingress,
             routing,
+            surface: ExecutionSurface::ManagedLaunch,
+        }
+    }
+
+    pub fn for_standalone_serve(routing: ProfileRoutingPolicy, ingress: IngressKey) -> Self {
+        Self {
+            bind: ListenSpec::default(),
+            ingress,
+            routing,
+            surface: ExecutionSurface::StandaloneServe,
         }
     }
 }

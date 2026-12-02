@@ -5,23 +5,17 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-anyhow = "1"
 async-trait = "0.1"
 axum = "0.8"
 base64 = "0.22"
 bytes = "1"
-flate2 = "1"
 futures-util = "0.3"
 getrandom = "0.3"
 http.workspace = true
 http-body-util = "0.1"
-hyper-util = { version = "0.1", features = ["client-proxy"] }
 libc = "0.2"
-once_cell = "1"
-regex-lite = "0.1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "rustls-tls-native-roots", "http2", "socks"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-rustls-native-certs = "0.8"
+ring = "0.17"
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -29,12 +23,9 @@ sha2 = "0.10"
 thiserror.workspace = true
 tiktoken-rs = { version = "0.12", default-features = false }
 tokio.workspace = true
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
 tokio-util.workspace = true
 url = "2"
 uuid = { version = "1", features = ["v4"] }
-webpki-roots = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"

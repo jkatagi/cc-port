@@ -5,7 +5,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use ccport_proxy::{CredentialMode, CredentialSource, ProviderId, ProxyRuntime, RoutingMode};
+use ccport_proxy::{
+    CredentialMode, CredentialSource, OpenAiRegistrationBinding, ProviderId, ProxyRuntime,
+    RoutingMode,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -111,12 +114,18 @@ struct Server {
 #[derive(PartialEq, Eq)]
 struct Session {
     profile: String,
-    provider: ProviderId,
-    credential: String,
-    source_binding: (CredentialMode, Option<PathBuf>),
+    bindings: BTreeMap<ProviderId, SessionBinding>,
+    openai_registration: Option<OpenAiRegistrationBinding>,
     cwd: PathBuf,
     config_dir: PathBuf,
     direct: bool,
+}
+
+#[derive(PartialEq, Eq)]
+struct SessionBinding {
+    credential: String,
+    mode: CredentialMode,
+    external_file: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -219,16 +228,19 @@ impl Server {
         paths.cwd = requested_cwd(root, call.cwd.as_deref())?;
         let (name, selected) = profile::select(&loaded.config, app.env, Some(&call.profile))?;
         let policy = selected.policy(name)?;
-        let provider = match policy.mode {
-            RoutingMode::Single(ProviderId::Codex) => ProviderId::Codex,
-            RoutingMode::Single(ProviderId::Glm) => ProviderId::Glm,
+        match policy.mode {
+            RoutingMode::Single(ProviderId::OpenAi | ProviderId::Glm) | RoutingMode::Mixed => (),
             _ => {
                 return Err(CliError::invalid(
                     "invalid_delegation_profile",
-                    "Use a single-provider Codex or GLM profile for delegation",
+                    "Use an OpenAI or GLM profile, or a previously confirmed mixed profile, for delegation",
                 ));
             }
-        };
+        }
+        if policy.mode == RoutingMode::Mixed {
+            launch::mixed::require_saved_consent(&paths.state, &policy)?;
+        }
+        let siwc_profile = policy.bindings.get(&ProviderId::OpenAi);
         // MCP does not inherit ephemeral mode or CLI session sharing.
         let flags = Launch {
             profile: Some(name.to_owned()),
@@ -246,30 +258,53 @@ impl Server {
         let delegation_policy = loaded.config.sharing.delegation_enabled();
         let args = argv::inspect(raw, &paths.cwd, delegation_policy)?;
         let options = profile::launch_options(selected, app.env, &flags, &args)?;
-        let credential = policy.bindings.get(&provider).expect("validated binding");
         let runtime_config =
             profile::runtime_config(&loaded.config, &policy, app.paths, app.env, None)?;
-        let source = &runtime_config
+        let bindings = runtime_config
             .credentials
-            .first()
-            .expect("validated runtime binding")
-            .source;
-        let external = match source {
-            CredentialSource::CodexCliReadOnly { auth_file }
-            | CredentialSource::OpenCodeGlmReadOnly { auth_file } => Some(auth_file.clone()),
-            _ => None,
-        };
+            .iter()
+            .map(|binding| {
+                let source = &binding.source;
+                let external_file = match source {
+                    CredentialSource::OpenCodeGlmReadOnly { auth_file } => Some(auth_file.clone()),
+                    _ => None,
+                };
+                (
+                    binding.provider,
+                    SessionBinding {
+                        credential: binding.profile.to_string(),
+                        mode: source.mode(),
+                        external_file,
+                    },
+                )
+            })
+            .collect();
+        let mut runtime = selected.configure_runtime(ProxyRuntime::new(runtime_config)?)?;
+        runtime.validate_policy(&policy)?;
+        let mut openai_registration = None;
+        if let Some(profile) = siwc_profile {
+            openai_registration = runtime.openai_registration_binding(profile).await?;
+            if let Some(binding) = &openai_registration {
+                runtime =
+                    runtime.with_openai_registration_binding(profile.clone(), binding.clone())?;
+            } else if call.session_id.is_some()
+                || policy.mode == RoutingMode::Single(ProviderId::OpenAi)
+            {
+                return Err(CliError::invalid(
+                    "siwc_delegation_login_required",
+                    "Sign in with ChatGPT before delegating through OpenAI",
+                ));
+            }
+        }
+        let can_resume = siwc_profile.is_none() || openai_registration.is_some();
         let scope = Session {
             profile: name.to_owned(),
-            provider,
-            credential: credential.to_string(),
-            source_binding: (source.mode(), external),
+            bindings,
+            openai_registration,
             cwd: paths.cwd.clone(),
             config_dir: paths.claude_root.clone(),
             direct: options.mode == LaunchMode::Direct,
         };
-        let runtime = selected.configure_runtime(ProxyRuntime::new(runtime_config)?)?;
-        runtime.validate_policy(&policy)?;
         let mut args = args;
         if let Some(session) = call.session_id {
             if !valid_session(&session) || self.sessions.get(&session) != Some(&scope) {
@@ -324,6 +359,7 @@ impl Server {
         let session = document
             .and_then(|value| value.get("session_id"))
             .and_then(Value::as_str)
+            .filter(|_| can_resume)
             .filter(|id| valid_session(id) && !outcome.is_sensitive(id))
             .filter(|id| self.sessions.get(*id).is_none_or(|prior| prior == &scope));
         let success = outcome.code == 0
@@ -399,7 +435,7 @@ fn tool_result(payload: Value) -> Value {
 }
 
 fn tool_definition() -> Value {
-    json!({"name":"ccport_delegate", "description":"Delegate work to a user-selected single-provider Codex or GLM profile. The prompt and task content are sent to that provider.",
+    json!({"name":"ccport_delegate", "description":"Run a managed Claude Code delegation with a user-selected OpenAI, GLM, or previously confirmed mixed profile. The prompt and task content may be sent to the selected providers.",
     "inputSchema":{"type":"object","additionalProperties":false,"required":["profile","prompt"],"properties":{
         "profile":{"type":"string"},"prompt":{"type":"string","maxLength":PROMPT_LIMIT},"direct":{"type":"boolean","default":false},
         "cwd":{"type":"string","description":"Absolute path at or below the MCP startup directory"},"model":{"type":"string"},

@@ -1,9 +1,9 @@
-schema_version = 1
-default_profile = 'codex'
+schema_version = 2
+default_profile = 'openai'
 
-[credentials.codex-personal]
-provider = 'codex'
-source = 'auto'
+[credentials.openai]
+provider = 'openai'
+source = 'siwc'
 
 [credentials.zai-plan]
 provider = 'glm'
@@ -13,12 +13,12 @@ source = 'auto'
 provider = 'claude'
 source = 'claude-cli'
 
-[profiles.codex]
-providers = ['codex']
+[profiles.openai]
+providers = ['openai']
 launch_mode = 'proxy'
 config_mode = 'isolated'
-credentials = { codex = 'codex-personal' }
-slots = { main = '@codex/default', subagent = 'inherit', small = '@codex/fast' }
+credentials = { openai = 'openai' }
+slots = { main = 'auto', subagent = 'inherit', small = 'auto' }
 
 [profiles.glm]
 providers = ['glm']
@@ -29,11 +29,11 @@ credentials = { glm = 'zai-plan' }
 slots = { main = '@glm/main', subagent = '@glm/subagent', small = '@glm/subagent' }
 
 [profiles.mixed]
-providers = ['claude', 'codex', 'glm']
+providers = ['claude', 'openai', 'glm']
 launch_mode = 'proxy'
 config_mode = 'isolated'
-credentials = { claude = 'claude-user', codex = 'codex-personal', glm = 'zai-plan' }
-slots = { main = '@codex/default', subagent = 'inherit', small = '@codex/fast' }
+credentials = { claude = 'claude-user', openai = 'openai', glm = 'zai-plan' }
+slots = { main = '@glm/main', subagent = 'inherit', small = '@glm/subagent' }
 allow_cross_provider = true
 carry_portable_summary = false
 

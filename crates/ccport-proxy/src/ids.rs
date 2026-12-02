@@ -87,7 +87,7 @@ fn canonical_model_id(value: &str) -> bool {
     if let Some(model) = value.strip_prefix("claude-") {
         model_slug(model)
     } else if let Some((provider, model)) = value.split_once(':') {
-        matches!(provider, "codex" | "glm") && model_slug(model)
+        matches!(provider, "openai" | "glm") && model_slug(model)
     } else {
         false
     }
@@ -110,7 +110,7 @@ validated_id!(EffortId, effort_id, "invalid_effort_id");
 #[non_exhaustive]
 pub enum ProviderId {
     Claude,
-    Codex,
+    OpenAi,
     Glm,
 }
 
@@ -118,7 +118,7 @@ impl ProviderId {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Claude => "claude",
-            Self::Codex => "codex",
+            Self::OpenAi => "openai",
             Self::Glm => "glm",
         }
     }
@@ -136,7 +136,7 @@ impl FromStr for ProviderId {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "claude" => Ok(Self::Claude),
-            "codex" => Ok(Self::Codex),
+            "openai" => Ok(Self::OpenAi),
             "glm" => Ok(Self::Glm),
             _ => Err(ProxyError::InvalidConfiguration("unknown_provider")),
         }
@@ -145,8 +145,8 @@ impl FromStr for ProviderId {
 
 impl PublicModelId {
     pub fn provider(&self) -> ProviderId {
-        if self.0.starts_with("codex:") {
-            ProviderId::Codex
+        if self.0.starts_with("openai:") {
+            ProviderId::OpenAi
         } else if self.0.starts_with("glm:") {
             ProviderId::Glm
         } else {

@@ -53,6 +53,7 @@ pub fn parse_sse_events_with_stats(input: &[u8]) -> (Vec<SseEvent>, SseParseStat
     (events, payload)
 }
 
+#[cfg(test)]
 pub fn encode_sse_event(event: Option<&str>, data: &str) -> Vec<u8> {
     let mut out = String::new();
     if let Some(event) = event {

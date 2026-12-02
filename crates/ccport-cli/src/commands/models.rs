@@ -33,8 +33,8 @@ pub(crate) async fn run(
             _ => "unknown",
         };
         let src = match entry.source {
-            ModelSource::BuiltIn => "built_in", ModelSource::Profile => "profile", ModelSource::CodexLocal => "codex_local",
-            ModelSource::CodexRemote => "codex_remote", ModelSource::GlmCapabilityTable => "glm_capability_table", _ => "unknown",
+            ModelSource::BuiltIn => "built_in", ModelSource::Profile => "profile", ModelSource::OpenAiCache => "openai_cache",
+            ModelSource::GlmCapabilityTable => "glm_capability_table", _ => "unknown",
         };
         let (freshness, age_secs) = match entry.freshness {
             Freshness::BuiltIn => ("built_in", None), Freshness::Fresh { age } => ("fresh", Some(age.as_secs())),
@@ -45,10 +45,18 @@ pub(crate) async fn run(
             EffortCapabilities::Levels { default, supported } => json!({"kind": "levels", "default": default.as_ref().map(|id| id.as_str()), "supported": supported.iter().map(|lvl| lvl.id.as_str()).collect::<Vec<_>>()}),
             _ => json!({"kind": "unknown"}),
         };
-        let _ = writeln!(text, "{}\t{}\t{availability}\t{freshness}", entry.public_id, entry.provider.as_str());
-        json!({ "id": entry.public_id.as_str(), "provider": entry.provider.as_str(), "availability": availability, "source": src, "freshness": freshness, "age_secs": age_secs,
+        let display_name = snapshot.display_name(&entry.public_id);
+        // Keep each model on one terminal line even if the remote label contains control characters.
+        let name = display_name.map(|name| name.replace(char::is_control, " "));
+        let suffix = name.as_ref().map_or_else(String::new, |name| format!("\t{name}"));
+        let _ = writeln!(text, "{}\t{}\t{availability}\t{freshness}{suffix}", entry.public_id, entry.provider.as_str());
+        let mut model = json!({ "id": entry.public_id.as_str(), "provider": entry.provider.as_str(), "availability": availability, "source": src, "freshness": freshness, "age_secs": age_secs,
             "capabilities": { "max_context_tokens": entry.capabilities.max_context_tokens, "max_input_tokens": entry.capabilities.max_input_tokens, "max_output_tokens": entry.capabilities.max_output_tokens, "auto_compact_window": entry.capabilities.auto_compact_window, "effort": effort }
-        })
+        });
+        if let Some(name) = name {
+            model["display_name"] = json!(name);
+        }
+        model
     }).collect();
     let stale = snapshot.entries().iter().any(|entry| {
         entry.visibility == ModelVisibility::Listed

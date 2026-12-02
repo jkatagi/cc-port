@@ -1,35 +1,28 @@
-//! `ccport` proxy library, providing Codex and local-only server support.
+//! `ccport` proxy library, providing local-only Claude, OpenAI SIWC, and GLM routing.
 
 mod anthropic;
 mod auth;
 mod budget;
 mod catalog;
-mod codex_dispatch;
 mod compat;
 mod config;
 mod diagnostics;
 mod error;
 mod gateway;
 mod ids;
-mod logging;
-mod monitor;
-#[allow(dead_code)] // Keep the ported generic conversions for adapters beyond Codex native/chat.
-mod openai_compat;
-mod provider;
 mod providers;
-mod registry;
 mod request_identity;
 #[allow(dead_code)] // Keep the upstream retry API for tests.
 mod retry;
 mod routing;
 mod runtime;
 mod server;
-mod traffic;
 
 pub use auth::{
     AuthAction, AuthEvent, AuthObserver, CredentialBinding, CredentialMode, CredentialRevision,
     CredentialSource, CredentialState, CredentialStatus, CredentialStore, CredentialValue,
-    GlmDirectSpec, OwnedBackend, StoreError, StoredCredential,
+    GlmDirectSpec, LogoutOptions, LogoutOutcome, OwnedBackend, SiwcCredential, StoreError,
+    StoredCredential,
 };
 pub use catalog::{
     CapabilitySupport, CatalogSnapshot, EffortCapabilities, EffortLevel, Freshness,
@@ -37,8 +30,8 @@ pub use catalog::{
     ModelSource, ModelVisibility, ResolveError, ServiceTier,
 };
 pub use config::{
-    API_VERSION, CodexFeatures, CodexRuntimeOptions, CodexTransport, DEFAULT_LISTEN_ADDR,
-    DiagnosticsPolicy, INGRESS_HEADER, IngressKey, ListenSpec, PRODUCT, ProxyConfig, RuntimeConfig,
+    API_VERSION, DEFAULT_LISTEN_ADDR, DiagnosticsPolicy, ExecutionSurface, INGRESS_HEADER,
+    IngressKey, ListenSpec, OpenAiRuntimeOptions, PRODUCT, ProxyConfig, RuntimeConfig,
     ShutdownSignal, StatePaths,
 };
 pub use diagnostics::{
@@ -47,6 +40,7 @@ pub use diagnostics::{
 };
 pub use error::{ProxyError, ProxyErrorKind};
 pub use ids::{CredentialProfileId, EffortId, ProfileName, ProviderId, PublicModelId};
+pub use providers::openai::OpenAiRegistrationBinding;
 pub use routing::{
     ImagePruning, ProfileRoutingPolicy, ReasoningPortability, ResolveOptions, RoutingMode,
 };

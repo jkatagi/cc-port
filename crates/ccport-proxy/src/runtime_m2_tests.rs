@@ -27,7 +27,6 @@ fn fixture(
     let mut cfg = RuntimeConfig::new(StatePaths {
         state_dir: temp.path().join("state"),
         diagnostics_dir: temp.path().join("errors"),
-        codex_models_cache: None,
     });
     cfg.credentials.push(CredentialBinding {
         profile: profile.clone(),
@@ -42,7 +41,6 @@ fn fixture(
         aliases: BTreeMap::new(),
         reasoning: ReasoningPortability::Off,
         images: ImagePruning::Off,
-        openai_surface: false,
     };
     (cfg, policy, profile)
 }
@@ -54,17 +52,6 @@ fn http() -> reqwest::Client {
         .timeout(Duration::from_secs(3))
         .build()
         .unwrap()
-}
-
-fn models(
-    client: &reqwest::Client,
-    proxy: &ProxyHandle,
-    key: &IngressKey,
-    query: &str,
-) -> reqwest::RequestBuilder {
-    client
-        .get(format!("http://{}/v1/models{query}", proxy.addr()))
-        .header(crate::INGRESS_HEADER, key.expose_secret())
 }
 
 fn request(
@@ -85,144 +72,6 @@ async fn run_mock(app: Router, prefix: &str) -> (String, tokio::task::JoinHandle
         axum::serve(listener, app).await.unwrap();
     });
     (endpoint, task)
-}
-
-#[tokio::test]
-async fn codex_local_list_count_and_generate_share_selection_and_generation() {
-    let temp = tempfile::tempdir().unwrap();
-    let (mut config, policy, _) = fixture(
-        &temp,
-        ProviderId::Codex,
-        CredentialSource::Owned {
-            backend: OwnedBackend::File,
-        },
-    );
-    let cache_path = temp.path().join("models_cache.json");
-    config.paths.codex_models_cache = Some(cache_path.clone());
-    std::fs::write(&cache_path, serde_json::to_vec(&json!({"models":[
-        {"slug":"gpt-fixture-new", "supported_in_api":true, "visibility":"list", "use_responses_lite": true},
-        {"slug":"gpt-fixture-hidden", "supported_in_api":true, "visibility":"hide"},
-        {"slug":"gpt-fixture-user-only", "supported_in_api":false, "visibility":"list"}
-    ]})).unwrap()).unwrap();
-    let runtime = ProxyRuntime::new(config).unwrap();
-    let client = http();
-    let key = IngressKey::generate().unwrap();
-    let snapshot = runtime
-        .catalog(&ResolveOptions {
-            routing: policy.clone(),
-        })
-        .await
-        .unwrap();
-    let new = snapshot.resolve("gpt-fixture-new").unwrap();
-    assert_eq!(new.source, crate::ModelSource::CodexLocal);
-    assert_eq!(new.lane, crate::ModelLane::CodexResponsesLite);
-    assert_eq!(new.availability, ModelAvailability::NeedsCredential);
-    assert!(snapshot.resolve("codex:gpt-fixture-hidden").is_err());
-    assert!(snapshot.resolve("codex:gpt-fixture-user-only").is_err());
-    let mut proxy = runtime
-        .start(ProxyConfig::new(policy.clone(), key.clone()))
-        .await
-        .unwrap();
-    assert!(Arc::ptr_eq(&snapshot, &proxy.catalog()));
-    let list: Value = models(&client, &proxy, &key, "?limit=1000")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(list["generation"], snapshot.generation());
-    let entries = list["data"].as_array().unwrap();
-    assert!(
-        entries
-            .iter()
-            .any(|entry| entry["id"] == "codex:gpt-fixture-new")
-    );
-    assert!(
-        !entries
-            .iter()
-            .any(|entry| entry["id"] == "codex:gpt-fixture-hidden")
-    );
-    let first = list["first_id"].as_str().unwrap();
-    let next: Value = models(&client, &proxy, &key, &format!("?after_id={first}&limit=1"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let next_id = next["first_id"].as_str().unwrap();
-    assert_eq!(next["data"].as_array().unwrap().len(), 1);
-    assert_ne!(next_id, first);
-    let prev: Value = models(
-        &client,
-        &proxy,
-        &key,
-        &format!("?before_id={next_id}&limit=1"),
-    )
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
-    assert_eq!(prev["first_id"], first);
-    for query in [
-        "?after_id=codex:gpt-fixture-hidden",
-        "?limit=0",
-        "?limit=1001",
-        "?limit=2&limit=1",
-        "?before_id=a&after_id=b",
-    ] {
-        assert_eq!(
-            models(&client, &proxy, &key, query)
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            400
-        );
-    }
-    let body =
-        json!({"model":"codex:gpt-fixture-new", "messages":[{"role":"user","content":"sample"}]});
-    let count = request(&client, &proxy, &key, "/v1/messages/count_tokens")
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(count.status(), 200);
-    // Dispatch uses the same entry. Without credentials, it returns 401 before any network request.
-    let generation = request(&client, &proxy, &key, "/v1/messages")
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(generation.status(), 401);
-    for id in ["codex:gpt-fixture-hidden", "glm:glm-5.4", "claude-opus-5-5"] {
-        for path in ["/v1/messages", "/v1/messages/count_tokens"] {
-            assert_eq!(
-                request(&client, &proxy, &key, path)
-                    .json(&json!({"model":id,"messages":[]}))
-                    .send()
-                    .await
-                    .unwrap()
-                    .status(),
-                404
-            );
-        }
-    }
-    let mut collision = policy;
-    collision.aliases.insert(
-        "gpt-5.5".into(),
-        PublicModelId::new("codex:gpt-5.4").unwrap(),
-    );
-    assert!(
-        runtime
-            .catalog(&ResolveOptions { routing: collision })
-            .await
-            .is_err()
-    );
-    proxy.shutdown(Duration::from_secs(1)).await.unwrap();
 }
 
 #[tokio::test]
@@ -421,66 +270,36 @@ impl AuthObserver for NoEvents {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn both_external_credential_formats_stay_byte_identical() {
+async fn opencode_credential_format_stays_byte_identical() {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
 
     let temp = tempfile::tempdir().unwrap();
-    let codex_file = temp.path().join("fixture-codex.json");
     let glm_file = temp.path().join("fixture-opencode.json");
-    let codex_bytes = br#"{"tokens": {"access_token": "fixture-access", "refresh_token": "fixture-unused", "expires_at": 4000000000}}"#;
     let glm_bytes = br#"{"zai-coding-plan": {"type": "api", "key": "unit-test-placeholder"}}"#;
-    for (path, bytes) in [
-        (&codex_file, codex_bytes.as_slice()),
-        (&glm_file, glm_bytes.as_slice()),
-    ] {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)
-            .unwrap()
-            .write_all(bytes)
-            .unwrap();
-    }
-    let (mut cfg, codex_policy, codex_profile) = fixture(
-        &temp,
-        ProviderId::Codex,
-        CredentialSource::CodexCliReadOnly {
-            auth_file: codex_file.clone(),
-        },
-    );
-    let (glm_cfg, glm_policy, glm_profile) = fixture(
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&glm_file)
+        .unwrap()
+        .write_all(glm_bytes)
+        .unwrap();
+    let (cfg, glm_policy, glm_profile) = fixture(
         &temp,
         ProviderId::Glm,
         CredentialSource::OpenCodeGlmReadOnly {
             auth_file: glm_file.clone(),
         },
     );
-    cfg.credentials.extend(glm_cfg.credentials);
     let runtime = ProxyRuntime::new(cfg).unwrap();
-    assert_eq!(
-        runtime.auth_status(&codex_profile).await.unwrap().state,
-        CredentialState::Usable
-    );
     assert_eq!(
         runtime.auth_status(&glm_profile).await.unwrap().state,
         CredentialState::Usable
     );
-    for profile in [&codex_profile, &glm_profile] {
-        assert_eq!(
-            runtime.auth_logout(profile).await.unwrap_err().kind(),
-            crate::ProxyErrorKind::ReadOnly
-        );
-    }
     assert_eq!(
         runtime
-            .auth_login(
-                &codex_profile,
-                AuthAction::CodexDevice,
-                Arc::new(NoEvents),
-                ShutdownSignal::new()
-            )
+            .auth_logout(&glm_profile, LogoutOptions::default())
             .await
             .unwrap_err()
             .kind(),
@@ -505,8 +324,6 @@ async fn both_external_credential_formats_stay_byte_identical() {
             .await
             .is_ok()
     );
-    assert!(runtime.diagnose(&codex_policy).await.is_ok());
-    assert_eq!(std::fs::read(codex_file).unwrap(), codex_bytes.as_slice());
     assert_eq!(std::fs::read(glm_file).unwrap(), glm_bytes.as_slice());
     assert!(!temp.path().join("state").exists());
 }
@@ -560,8 +377,15 @@ async fn owned_glm_auth_round_trips_without_exposing_secrets_and_direct_rejects_
             .resolve("glm:glm-5.2-highspeed")
             .is_ok()
     );
+    assert!(
+        runtime
+            .auth_logout(&profile, LogoutOptions::default())
+            .await
+            .unwrap()
+            .local_session_cleared
+    );
     assert_eq!(
-        runtime.auth_logout(&profile).await.unwrap().state,
+        runtime.auth_status(&profile).await.unwrap().state,
         CredentialState::Missing
     );
     assert!(

@@ -1,6 +1,6 @@
 use axum::{body::Body, http::StatusCode, response::Response};
 use bytes::Bytes;
-use http::{HeaderMap, HeaderName};
+use http::HeaderMap;
 use reqwest::redirect::Policy;
 use serde_json::Value;
 use std::{collections::HashSet, time::Duration};
@@ -145,12 +145,12 @@ impl ClaudeRelay {
         let excluded = connection_exclusions(upstream_headers);
         let mut response = Response::builder().status(status);
         if let Some(response_headers) = response.headers_mut() {
-            for name in RESPONSE_HEADERS {
-                if excluded.contains(*name) {
-                    continue;
-                }
-                let name = HeaderName::from_static(name);
-                for value in upstream_headers.get_all(&name) {
+            for (name, value) in upstream_headers {
+                let text = name.as_str();
+                if !excluded.contains(text)
+                    && (RESPONSE_HEADERS.contains(&text)
+                        || text.starts_with("anthropic-ratelimit-unified-"))
+                {
                     response_headers.append(name.clone(), value.clone());
                 }
             }
@@ -306,10 +306,7 @@ fn inspect_content(content: &Value, assistant: bool) -> bool {
                             .and_then(Value::as_str)
                             .is_none_or(|data| data.is_empty() || data.starts_with("ccp:"))
                 }
-                Some(
-                    "encrypted_content" | "opaque" | "reasoning" | "codex_reasoning"
-                    | "compaction_trigger",
-                ) => true,
+                Some("encrypted_content" | "opaque" | "reasoning" | "compaction_trigger") => true,
                 Some("tool_result") => content
                     .get("content")
                     .is_some_and(|nested| inspect_content(nested, false)),
@@ -441,7 +438,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let relay = ClaudeRelay::new(endpoint).unwrap();
-        let body = Bytes::from_static(br#"{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"private","signature":"ccp:codex:v1:foreign"}]}]}"#);
+        let body = Bytes::from_static(br#"{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"private","signature":"ccp:foreign"}]}]}"#);
         let parsed: Value = serde_json::from_slice(&body).unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(

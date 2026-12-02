@@ -21,7 +21,7 @@ pub enum ProviderFailure {
     ProtocolViolation,
     UpstreamUnavailable,
     UnsupportedCapability,
-    OutputLimit,
+    Siwc(SiwcFailure),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,6 +30,95 @@ pub struct HttpFailureMapping {
     pub error_type: &'static str,
     pub code: &'static str,
     pub message: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SiwcFailure {
+    UsageLimit,
+    UsageUnavailable,
+    UserUnavailable,
+    UserNotEligible,
+    UnsupportedCapability,
+    RouteNotSupported,
+    InvalidUser,
+    ScopeNotAuthorized,
+    InvalidAuthorizationContext,
+}
+
+impl SiwcFailure {
+    pub(crate) fn from_code(code: &str) -> Option<Self> {
+        Some(match code {
+            "subscription_sharing_usage_limit_exceeded" => Self::UsageLimit,
+            "subscription_sharing_usage_unavailable" => Self::UsageUnavailable,
+            "subscription_sharing_user_unavailable" => Self::UserUnavailable,
+            "subscription_sharing_user_not_eligible" => Self::UserNotEligible,
+            "subscription_sharing_unsupported_capability" => Self::UnsupportedCapability,
+            "subscription_sharing_route_not_supported" => Self::RouteNotSupported,
+            "subscription_sharing_invalid_user" => Self::InvalidUser,
+            "chatpass_v2_scope_not_authorized" => Self::ScopeNotAuthorized,
+            "chatpass_v2_invalid_authorization_context" => Self::InvalidAuthorizationContext,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn mapping(self) -> HttpFailureMapping {
+        match self {
+            Self::UsageLimit => map(
+                429,
+                "rate_limit_error",
+                "subscription_sharing_usage_limit_exceeded",
+                "ChatGPT plan usage limit reached. See https://chatgpt.com/settings/usage.",
+            ),
+            Self::UsageUnavailable => map(
+                503,
+                "api_error",
+                "subscription_sharing_usage_unavailable",
+                "ChatGPT plan usage is temporarily unavailable.",
+            ),
+            Self::UserUnavailable => map(
+                503,
+                "api_error",
+                "subscription_sharing_user_unavailable",
+                "The ChatGPT subscriber is temporarily unavailable.",
+            ),
+            Self::UserNotEligible => map(
+                403,
+                "permission_error",
+                "subscription_sharing_user_not_eligible",
+                "This ChatGPT plan is not eligible for Sign in with ChatGPT.",
+            ),
+            Self::UnsupportedCapability => map(
+                400,
+                "invalid_request_error",
+                "subscription_sharing_unsupported_capability",
+                "This capability is unavailable with Sign in with ChatGPT.",
+            ),
+            Self::RouteNotSupported => map(
+                403,
+                "permission_error",
+                "subscription_sharing_route_not_supported",
+                "This API route is unavailable with Sign in with ChatGPT.",
+            ),
+            Self::InvalidUser => map(
+                401,
+                "authentication_error",
+                "subscription_sharing_invalid_user",
+                "The ChatGPT subscriber could not be verified.",
+            ),
+            Self::ScopeNotAuthorized => map(
+                403,
+                "permission_error",
+                "chatpass_v2_scope_not_authorized",
+                "Sign in with ChatGPT did not grant the required permissions.",
+            ),
+            Self::InvalidAuthorizationContext => map(
+                403,
+                "permission_error",
+                "chatpass_v2_invalid_authorization_context",
+                "Sign in with ChatGPT did not grant this authorization context.",
+            ),
+        }
+    }
 }
 
 /// Maps an HTTP status to a safe failure category without inspecting the body.
@@ -145,24 +234,20 @@ impl ProviderFailure {
                 "unsupported_capability",
                 "The requested capability is unsupported.",
             ),
-            F::OutputLimit => map(200, "", "", ""),
+            F::Siwc(issue) => issue.mapping(),
         }
     }
 
     pub fn is_transient(&self) -> bool {
         matches!(
             self,
-            Self::RateLimited { .. }
+            Self::Siwc(SiwcFailure::UsageUnavailable | SiwcFailure::UserUnavailable)
+                | Self::RateLimited { .. }
                 | Self::Overloaded
                 | Self::Timeout
                 | Self::UpstreamTransport
                 | Self::UpstreamUnavailable
         )
-    }
-
-    /// Represents output limits as a normal stop reason, not an API error.
-    pub fn anthropic_stop_reason(&self) -> Option<&'static str> {
-        matches!(self, Self::OutputLimit).then_some("max_tokens")
     }
 
     /// Builds a safe Anthropic Messages API error JSON body.
@@ -205,6 +290,9 @@ pub fn classify_anthropic_error(
     code: Option<&str>,
     message: Option<&str>,
 ) -> ProviderFailure {
+    if let Some(issue) = code.and_then(SiwcFailure::from_code) {
+        return ProviderFailure::Siwc(issue);
+    }
     let token = code.or(error_type).unwrap_or("").to_ascii_lowercase();
     let text = message.unwrap_or("").to_ascii_lowercase();
     if token.contains("request_too_large") || token.contains("payload_too_large") {

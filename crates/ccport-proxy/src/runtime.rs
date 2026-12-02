@@ -3,34 +3,30 @@ use std::{
     fmt,
     net::SocketAddr,
     sync::{Arc, Mutex, RwLock},
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 
 use tokio::net::TcpListener;
 
 use crate::auth::{cache::CredentialCache, storage::make_store};
-use crate::budget::CodexBudget;
-use crate::catalog::codex_remote::{CodexRemoteCatalog, RemoteCatalogSnapshot};
-use crate::codex_dispatch::CodexDispatch;
+use crate::budget::OpenAiBudget;
 use crate::compat::resilience::CircuitBreaker;
 use crate::diagnostics::Diagnostics;
 use crate::gateway::{Backend, Gateway, GlmCredential};
-use crate::providers::codex::{
-    auth::{constants::CODEX_API_ENDPOINT, manager::CodexAuthManager},
-    client::CodexHttpClient,
-    translate::model_catalog::LocalCatalog,
-};
 use crate::providers::{
     anthropic::{CLAUDE_ENDPOINT, ClaudeRelay},
     glm::{self, GLM_ENDPOINT, GlmAdapter},
+    openai::{
+        OpenAiRegistrationBinding, SiwcManager, responses::SiwcResponses, storage::SiwcStore,
+    },
 };
 use crate::{
-    AuthAction, AuthObserver, CatalogSnapshot, CodexFeatures, CredentialBinding,
-    CredentialProfileId, CredentialSource, CredentialState, CredentialStatus, CredentialValue,
-    DiagnosticEntry, DiagnosticReport, DiagnosticSeverity, GlmDirectSpec, HealthInfo, HealthState,
-    InstanceId, ListenSpec, ModelAvailability, ProbeOutcome, ProbeReport, ProbeRequest,
-    ProfileRoutingPolicy, ProviderId, ProxyCapability, ProxyConfig, ProxyError, PublicModelId,
-    ResolveOptions, RoutingMode, RuntimeConfig, ShutdownSignal, StoreError,
+    AuthAction, AuthObserver, CatalogSnapshot, CredentialBinding, CredentialProfileId,
+    CredentialSource, CredentialState, CredentialStatus, CredentialValue, DiagnosticEntry,
+    DiagnosticReport, DiagnosticSeverity, ExecutionSurface, GlmDirectSpec, HealthInfo, HealthState,
+    InstanceId, ListenSpec, LogoutOptions, LogoutOutcome, ModelAvailability, ProbeOutcome,
+    ProbeReport, ProbeRequest, ProfileRoutingPolicy, ProviderId, ProxyCapability, ProxyConfig,
+    ProxyError, PublicModelId, ResolveOptions, RoutingMode, RuntimeConfig, ShutdownSignal,
 };
 
 type Breakers = BTreeMap<(ProviderId, CredentialProfileId, String), Arc<CircuitBreaker>>;
@@ -39,12 +35,11 @@ type Breakers = BTreeMap<(ProviderId, CredentialProfileId, String), Arc<CircuitB
 pub struct ProxyRuntime {
     config: Arc<RuntimeConfig>,
     stores: Arc<Mutex<BTreeMap<CredentialProfileId, Arc<CredentialCache>>>>,
-    budget: Arc<CodexBudget>,
-    features: CodexFeatures,
+    budget: Arc<OpenAiBudget>,
     claude_models: Option<Arc<BTreeSet<PublicModelId>>>,
     catalogs: Arc<Mutex<CatalogState>>,
-    local_catalog: Arc<LocalCatalog>,
-    remote_catalogs: Arc<Mutex<BTreeMap<CredentialProfileId, Arc<CodexRemoteCatalog>>>>,
+    openai: Arc<Mutex<BTreeMap<CredentialProfileId, Arc<SiwcManager>>>>,
+    expected_openai: BTreeMap<CredentialProfileId, OpenAiRegistrationBinding>,
     diagnostics: Arc<Diagnostics>,
     breakers: Arc<Mutex<Breakers>>,
 }
@@ -58,7 +53,6 @@ struct CatalogState {
 #[derive(Clone, Eq, PartialEq)]
 struct ViewKey {
     routing: ProfileRoutingPolicy,
-    full_lane: bool,
     claude_models: Option<Arc<BTreeSet<PublicModelId>>>,
 }
 
@@ -76,7 +70,6 @@ impl CatalogView {
 impl fmt::Debug for ProxyRuntime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ProxyRuntime")
-            .field("features", &self.features)
             .field("credentials", &"<redacted>")
             .finish_non_exhaustive()
     }
@@ -86,7 +79,7 @@ impl ProxyRuntime {
     /// Construction validates configuration only; it does not access files, credentials, or the network.
     pub fn new(config: RuntimeConfig) -> Result<Self, ProxyError> {
         config.validate()?;
-        let budget = Arc::new(CodexBudget::new(config.codex.max_concurrent));
+        let budget = Arc::new(OpenAiBudget::new(config.openai.max_concurrent));
         let diagnostics = Arc::new(Diagnostics::new(
             config.paths.diagnostics_dir.clone(),
             config.diagnostics.clone(),
@@ -95,19 +88,36 @@ impl ProxyRuntime {
             config: Arc::new(config),
             stores: Arc::new(Mutex::new(BTreeMap::new())),
             budget,
-            features: CodexFeatures::default(),
             claude_models: None,
             catalogs: Arc::new(Mutex::new(CatalogState::default())),
-            local_catalog: Arc::new(LocalCatalog::default()),
-            remote_catalogs: Arc::new(Mutex::new(BTreeMap::new())),
+            openai: Arc::new(Mutex::new(BTreeMap::new())),
+            expected_openai: BTreeMap::new(),
             diagnostics,
             breakers: Arc::new(Mutex::new(BTreeMap::new())),
         })
     }
 
-    pub fn with_codex_features(mut self, features: CodexFeatures) -> Self {
-        self.features = features;
-        self
+    /// Bind managed launch/resumption to a previously observed OpenAI enrollment.
+    pub fn with_openai_registration_binding(
+        mut self,
+        profile: CredentialProfileId,
+        expected: OpenAiRegistrationBinding,
+    ) -> Result<Self, ProxyError> {
+        if self.binding(&profile)?.provider != ProviderId::OpenAi {
+            return Err(ProxyError::InvalidConfiguration(
+                "credential_binding_provider_mismatch",
+            ));
+        }
+        self.expected_openai.insert(profile, expected);
+        Ok(self)
+    }
+
+    /// Read the local verified enrollment, without performing network I/O or refreshing tokens.
+    pub async fn openai_registration_binding(
+        &self,
+        profile: &CredentialProfileId,
+    ) -> Result<Option<OpenAiRegistrationBinding>, ProxyError> {
+        self.siwc(self.binding(profile)?)?.binding().await
     }
 
     /// Use the native Claude models allowed by the profile instead of the built-in list.
@@ -132,19 +142,7 @@ impl ProxyRuntime {
     }
 
     pub async fn start(&self, config: ProxyConfig) -> Result<ProxyHandle, ProxyError> {
-        self.start_with_endpoints(config, BTreeMap::new(), true)
-            .await
-    }
-
-    #[cfg(test)]
-    async fn start_codex(
-        &self,
-        config: ProxyConfig,
-        endpoint: String,
-    ) -> Result<ProxyHandle, ProxyError> {
-        assert_eq!(config.routing.mode, RoutingMode::Single(ProviderId::Codex));
-        self.start_with_endpoints(config, [(ProviderId::Codex, endpoint)].into(), false)
-            .await
+        self.start_with_endpoints(config, BTreeMap::new()).await
     }
 
     #[cfg(test)]
@@ -157,17 +155,28 @@ impl ProxyRuntime {
             (RoutingMode::Single(provider), Some(endpoint)) => [(provider, endpoint)].into(),
             _ => BTreeMap::new(),
         };
-        self.start_with_endpoints(config, endpoints, false).await
+        self.start_with_endpoints(config, endpoints).await
     }
 
     async fn start_with_endpoints(
         &self,
         config: ProxyConfig,
         mut test_endpoints: BTreeMap<ProviderId, String>,
-        schedule: bool,
     ) -> Result<ProxyHandle, ProxyError> {
-        config.bind.validate()?;
         self.validate_policy(&config.routing)?;
+        if config.routing.allowed.contains(&ProviderId::OpenAi) {
+            if config.surface != ExecutionSurface::ManagedLaunch {
+                return Err(ProxyError::InvalidConfiguration(
+                    "siwc_standalone_serve_forbidden",
+                ));
+            }
+            if !matches!(&config.bind, ListenSpec::Address(address) if address.port() == 0) {
+                return Err(ProxyError::InvalidConfiguration(
+                    "siwc_requires_ephemeral_listener",
+                ));
+            }
+        }
+        config.bind.validate()?;
         let options = ResolveOptions {
             routing: config.routing.clone(),
         };
@@ -181,25 +190,32 @@ impl ProxyRuntime {
             let endpoint = test_endpoints
                 .remove(&provider)
                 .unwrap_or_else(|| match provider {
-                    ProviderId::Codex => CODEX_API_ENDPOINT.to_owned(),
+                    ProviderId::OpenAi => "https://api.openai.com/v1/responses".to_owned(),
                     ProviderId::Claude => CLAUDE_ENDPOINT.to_owned(),
                     ProviderId::Glm => GLM_ENDPOINT.to_owned(),
                 });
             let breaker = self.breaker(provider, profile, &endpoint)?;
             let backend = match provider {
-                ProviderId::Codex => {
-                    let auth = self.codex_auth(binding)?;
-                    let client = Arc::new(CodexHttpClient::configured(
-                        auth.clone(),
-                        endpoint,
-                        self.features,
-                    )?);
-                    Backend::Codex(Box::new(CodexDispatch::new(
+                ProviderId::OpenAi => {
+                    let auth = self.siwc(binding)?;
+                    let enrollment = auth.binding().await?;
+                    if let Some(expected) = self.expected_openai.get(profile)
+                        && Some(expected) != enrollment.as_ref()
+                    {
+                        return Err(ProxyError::InvalidConfiguration(
+                            "siwc_registration_changed",
+                        ));
+                    }
+                    #[cfg(test)]
+                    let client = SiwcResponses::for_test(&endpoint)?;
+                    #[cfg(not(test))]
+                    let client = SiwcResponses::new()?;
+                    Backend::OpenAi {
                         client,
                         auth,
-                        self.budget.clone(),
-                        instance_id.clone(),
-                    )))
+                        enrollment,
+                        budget: self.budget.clone(),
+                    }
                 }
                 ProviderId::Claude => Backend::Claude(ClaudeRelay::new(endpoint)?),
                 ProviderId::Glm => {
@@ -218,16 +234,13 @@ impl ProxyRuntime {
         let addr = listener
             .local_addr()
             .map_err(|_| ProxyError::ListenerFailure)?;
-        let mut capabilities = [
+        let capabilities = [
             ProxyCapability::Messages,
             ProxyCapability::CountTokens,
             ProxyCapability::CatalogV1,
         ]
         .into_iter()
         .collect::<std::collections::BTreeSet<_>>();
-        if config.routing.openai_surface {
-            capabilities.extend([ProxyCapability::Responses, ProxyCapability::ChatCompletions]);
-        }
         let health = HealthInfo {
             product: crate::PRODUCT,
             api_version: crate::API_VERSION,
@@ -243,19 +256,7 @@ impl ProxyRuntime {
             breakers,
             self.diagnostics.clone(),
         )?);
-        let server = crate::server::start(
-            listener,
-            config.ingress,
-            health,
-            config.routing.openai_surface,
-            dispatch.clone(),
-        )?;
-        if schedule
-            && self.config.codex.remote_discovery
-            && config.routing.allowed.contains(&ProviderId::Codex)
-        {
-            dispatch.schedule_remote_refresh();
-        }
+        let server = crate::server::start(listener, config.ingress, health, dispatch)?;
         Ok(ProxyHandle {
             addr,
             catalog,
@@ -282,7 +283,6 @@ impl ProxyRuntime {
     fn key(&self, routing: &ProfileRoutingPolicy) -> ViewKey {
         ViewKey {
             routing: routing.clone(),
-            full_lane: self.features.full_lane,
             claude_models: self.claude_models.clone(),
         }
     }
@@ -321,29 +321,17 @@ impl ProxyRuntime {
             };
             statuses.insert(provider, status);
         }
-        let (local, age) = match &self.config.paths.codex_models_cache {
-            Some(path) if options.routing.allowed.contains(&ProviderId::Codex) => {
-                let path = path.clone();
-                let cache = self.local_catalog.clone();
-                tokio::task::spawn_blocking(move || cache.read(&path))
-                    .await
-                    .map_err(|_| ProxyError::ServerFailure)?
-            }
-            _ => (Vec::new(), Duration::ZERO),
+        let openai = if let Some(profile) = options.routing.bindings.get(&ProviderId::OpenAi) {
+            self.siwc(self.binding(profile)?)?.cached_models().await?
+        } else {
+            None
         };
-        let remote = self.remote_snapshot(&options.routing).await;
         let mut snapshot = crate::catalog::sources::build(
             &options.routing,
             &statuses,
-            local,
-            age,
-            self.features.full_lane,
             self.claude_models.as_deref(),
-            remote.as_ref().map(|(_, snapshot)| snapshot),
+            openai.as_ref().map(|(binding, cache)| (binding, cache)),
         )?;
-        if let Some((identity, _)) = remote {
-            snapshot.set_codex_identity(identity);
-        }
         let key = self.key(&options.routing);
         let mut state = self
             .catalogs
@@ -380,94 +368,34 @@ impl ProxyRuntime {
         &self,
         options: &ResolveOptions,
     ) -> Result<Arc<CatalogSnapshot>, ProxyError> {
-        self.refresh_remote(options, true).await?;
+        self.validate_policy(&options.routing)?;
+        if let Some(profile) = options.routing.bindings.get(&ProviderId::OpenAi) {
+            let result = self.siwc(self.binding(profile)?)?.refresh_models().await;
+            self.reload_profile_views(profile).await;
+            result?;
+        }
         self.catalog(options).await
     }
 
-    pub(crate) async fn refresh_remote(
-        &self,
-        options: &ResolveOptions,
-        force: bool,
-    ) -> Result<(), ProxyError> {
-        self.validate_policy(&options.routing)?;
-        if self.config.codex.remote_discovery
-            && let Some(profile) = options.routing.bindings.get(&ProviderId::Codex)
-        {
-            let binding = self.binding(profile)?;
-            let Some(identity) = self.codex_identity(binding).await else {
-                self.invalidate_remote(profile);
-                return Ok(());
-            };
-            let remote = self.remote_catalog(binding)?;
-            let cancel = tokio_util::sync::CancellationToken::new();
-            if let Ok(_lease) = self.budget.acquire(&cancel).await {
-                let _ = remote.refresh(identity, force).await;
-            }
+    fn siwc(&self, binding: &CredentialBinding) -> Result<Arc<SiwcManager>, ProxyError> {
+        let CredentialSource::Owned { backend } = binding.source else {
+            return Err(ProxyError::InvalidConfiguration(
+                "credential_binding_provider_mismatch",
+            ));
+        };
+        if binding.provider != ProviderId::OpenAi {
+            return Err(ProxyError::InvalidConfiguration(
+                "credential_binding_provider_mismatch",
+            ));
         }
-        Ok(())
-    }
-
-    async fn remote_snapshot(
-        &self,
-        policy: &ProfileRoutingPolicy,
-    ) -> Option<([u8; 32], RemoteCatalogSnapshot)> {
-        if !self.config.codex.remote_discovery {
-            return None;
+        let mut managers = self.openai.lock().map_err(|_| ProxyError::ServerFailure)?;
+        if let Some(manager) = managers.get(&binding.profile) {
+            return Ok(manager.clone());
         }
-        let profile = policy.bindings.get(&ProviderId::Codex)?;
-        let remote = self.remote_catalogs.lock().ok()?.get(profile)?.clone();
-        let identity = self.codex_identity(self.binding(profile).ok()?).await;
-        if let Some(identity) = identity {
-            remote
-                .snapshot(identity)
-                .map(|snapshot| (identity, snapshot))
-        } else {
-            remote.invalidate();
-            None
-        }
-    }
-
-    fn codex_auth(&self, binding: &CredentialBinding) -> Result<Arc<CodexAuthManager>, ProxyError> {
-        Ok(Arc::new(CodexAuthManager::new(
-            self.cache(binding)?,
-            matches!(binding.source, CredentialSource::CodexCliReadOnly { .. }),
-        )?))
-    }
-
-    async fn codex_identity(&self, binding: &CredentialBinding) -> Option<[u8; 32]> {
-        let stored = self.cache(binding).ok()?.load().await.ok()??;
-        let auth =
-            crate::providers::codex::auth::token_store::StoredAuth::from_value(&stored.value)
-                .ok()?;
-        auth.account_id.as_ref()?;
-        Some(auth.identity())
-    }
-
-    fn remote_catalog(
-        &self,
-        binding: &CredentialBinding,
-    ) -> Result<Arc<CodexRemoteCatalog>, ProxyError> {
-        let mut entries = self
-            .remote_catalogs
-            .lock()
-            .map_err(|_| ProxyError::ServerFailure)?;
-        if let Some(existing) = entries.get(&binding.profile) {
-            return Ok(existing.clone());
-        }
-        let remote = Arc::new(CodexRemoteCatalog::new(
-            self.codex_auth(binding)?,
-            self.config.codex.protocol_version.clone(),
-        )?);
-        entries.insert(binding.profile.clone(), remote.clone());
-        Ok(remote)
-    }
-
-    fn invalidate_remote(&self, profile: &CredentialProfileId) {
-        if let Ok(entries) = self.remote_catalogs.lock()
-            && let Some(remote) = entries.get(profile)
-        {
-            remote.invalidate();
-        }
+        let store = SiwcStore::new(&self.config.paths.state_dir, &binding.profile, backend);
+        let manager = Arc::new(SiwcManager::new(store)?);
+        managers.insert(binding.profile.clone(), manager.clone());
+        Ok(manager)
     }
 
     async fn reload_profile_views(&self, profile: &CredentialProfileId) {
@@ -493,6 +421,9 @@ impl ProxyRuntime {
         profile: &CredentialProfileId,
     ) -> Result<CredentialStatus, ProxyError> {
         let entry = self.binding(profile)?;
+        if entry.provider == ProviderId::OpenAi {
+            return self.siwc(entry)?.status(entry).await;
+        }
         let (state, expires_at, code) = match &entry.source {
             CredentialSource::ClaudeClient => (CredentialState::ClientManaged, None, None),
             _ if entry.provider == ProviderId::Glm => {
@@ -504,24 +435,6 @@ impl ProxyRuntime {
                     None => (CredentialState::Missing, None, Some("missing_credential")),
                 }
             }
-            _ if entry.provider == ProviderId::Codex => match self.cache(entry)?.load().await? {
-                Some(crate::StoredCredential {
-                    value: CredentialValue::Codex { expires_at, .. },
-                    ..
-                }) => {
-                    if expires_at <= SystemTime::now() {
-                        (
-                            CredentialState::Expired,
-                            Some(expires_at),
-                            Some("expired_credential"),
-                        )
-                    } else {
-                        (CredentialState::Usable, Some(expires_at), None)
-                    }
-                }
-                Some(_) => return Err(StoreError::InvalidFormat.into()),
-                None => (CredentialState::Missing, None, Some("missing_credential")),
-            },
             _ => return Err(ProxyError::ClientManaged),
         };
         Ok(CredentialStatus {
@@ -531,6 +444,11 @@ impl ProxyRuntime {
             state,
             expires_at,
             code,
+            client_registered: None,
+            granted_scopes_present: None,
+            chatgpt_tokens_use_direct: None,
+            resource_invoke_granted: None,
+            last_observed_at: None,
         })
     }
 
@@ -543,7 +461,11 @@ impl ProxyRuntime {
     ) -> Result<CredentialStatus, ProxyError> {
         let binding = self.owned_binding(profile)?;
         match (&action, binding.provider) {
-            (AuthAction::CodexBrowser | AuthAction::CodexDevice, ProviderId::Codex) => (),
+            (AuthAction::OpenAiSiwcBrowser, ProviderId::OpenAi) => {
+                self.siwc(binding)?.login(observer, cancel).await?;
+                self.reload_profile_views(profile).await;
+                return self.auth_status(profile).await;
+            }
             (AuthAction::GlmApiKey(key), ProviderId::Glm) => crate::auth::validate_glm_key(key)?,
             _ => {
                 return Err(ProxyError::InvalidConfiguration(
@@ -555,21 +477,16 @@ impl ProxyRuntime {
         let _guard = tokio::select! { biased; _ = cancel.cancelled() => return Err(ProxyError::AuthenticationCancelled), guard = cache.lock_refresh() => guard };
         let process_lock = tokio::select! { biased; _ = cancel.cancelled() => return Err(ProxyError::AuthenticationCancelled), result = cache.lock_process() => result? };
         let previous = cache.reload().await?.map(|record| record.revision);
-        let next = match action {
-            AuthAction::GlmApiKey(key) => CredentialValue::Glm(key),
-            action => {
-                crate::providers::codex::auth::oauth::login(action, observer, cancel.clone())
-                    .await?
-            }
+        let AuthAction::GlmApiKey(key) = action else {
+            unreachable!()
         };
+        let next = CredentialValue::Glm(key);
         if cancel.is_cancelled() {
             return Err(ProxyError::AuthenticationCancelled);
         }
-        self.invalidate_remote(profile);
         cache
             .compare_and_swap(previous, Some(next), Some(process_lock))
             .await?;
-        self.invalidate_remote(profile);
         self.reload_profile_views(profile).await;
         self.auth_status(profile).await
     }
@@ -577,22 +494,32 @@ impl ProxyRuntime {
     pub async fn auth_logout(
         &self,
         profile: &CredentialProfileId,
-    ) -> Result<CredentialStatus, ProxyError> {
+        options: LogoutOptions,
+    ) -> Result<LogoutOutcome, ProxyError> {
         let entry = self.owned_binding(profile)?;
+        if entry.provider == ProviderId::OpenAi {
+            let result = self.siwc(entry)?.logout(options).await;
+            self.reload_profile_views(profile).await;
+            return result;
+        }
         let cache = self.cache(entry)?;
         let _guard = cache.lock_refresh().await;
         let process_lock = cache.lock_process().await?;
-        self.invalidate_remote(profile);
-        if let Some(stored) = cache.reload().await? {
+        let local_session_cleared = if let Some(stored) = cache.reload().await? {
             cache
                 .compare_and_swap(Some(stored.revision), None, Some(process_lock))
                 .await?;
+            true
         } else {
             cache.invalidate().await;
-        }
-        self.invalidate_remote(profile);
+            false
+        };
         self.reload_profile_views(profile).await;
-        self.auth_status(profile).await
+        Ok(LogoutOutcome {
+            local_session_cleared,
+            already_signed_out: !local_session_cleared,
+            ..LogoutOutcome::default()
+        })
     }
 
     pub async fn diagnose(
@@ -664,33 +591,16 @@ impl ProxyRuntime {
         if request.timeout > Duration::from_secs(60) {
             return Err(ProxyError::InvalidConfiguration("probe_timeout_too_large"));
         }
-        let outcome = if request.provider == ProviderId::Codex {
-            let binding = self.binding(&request.routing.bindings[&ProviderId::Codex])?;
-            if let Some(model) = &request.model {
-                let snapshot = self
-                    .catalog(&ResolveOptions {
-                        routing: request.routing.clone(),
-                    })
-                    .await?;
-                if snapshot.resolve(model.as_str()).is_err() {
-                    return Err(ProxyError::InvalidConfiguration("invalid_probe_target"));
-                }
-            }
-            if let Some(identity) = self.codex_identity(binding).await {
-                let remote = self.remote_catalog(binding)?;
-                let probe = async {
-                    let cancel = tokio_util::sync::CancellationToken::new();
-                    let _lease = self.budget.acquire(&cancel).await.map_err(|_| ())?;
-                    Ok::<_, ()>(remote.probe(identity, request.timeout).await)
-                };
-                match tokio::time::timeout(request.timeout, probe).await {
-                    Ok(Ok(outcome)) => outcome,
-                    Ok(Err(())) => ProbeOutcome::Blocked,
-                    Err(_) => ProbeOutcome::Unreachable,
-                }
-            } else {
-                ProbeOutcome::AuthenticationRequired
-            }
+        let outcome = if request.provider == ProviderId::OpenAi {
+            let binding = self.binding(&request.routing.bindings[&ProviderId::OpenAi])?;
+            let auth = self.siwc(binding)?;
+            let slug = request
+                .model
+                .as_ref()
+                .and_then(|model| model.as_str().strip_prefix("openai:"));
+            tokio::time::timeout(request.timeout, auth.probe(slug))
+                .await
+                .unwrap_or(ProbeOutcome::Unreachable)
         } else {
             ProbeOutcome::Unsupported
         };
@@ -864,5 +774,5 @@ mod m3_tests;
 #[path = "runtime_m2_tests.rs"]
 mod m2_tests;
 #[cfg(test)]
-#[path = "runtime_tests.rs"]
+#[path = "runtime_siwc_tests.rs"]
 mod tests;

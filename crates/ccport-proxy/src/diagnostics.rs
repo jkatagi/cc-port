@@ -36,8 +36,6 @@ pub enum ProxyCapability {
     Messages,
     CountTokens,
     CatalogV1,
-    Responses,
-    ChatCompletions,
 }
 
 impl ProxyCapability {
@@ -46,8 +44,6 @@ impl ProxyCapability {
             Self::Messages => "messages",
             Self::CountTokens => "count_tokens",
             Self::CatalogV1 => "catalog_v1",
-            Self::Responses => "responses",
-            Self::ChatCompletions => "chat_completions",
         }
     }
 }

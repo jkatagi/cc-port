@@ -87,7 +87,7 @@ fn request_fixture_delegation(mut input: impl Write, cwd: &Path) {
     for packet in [
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}),
         json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
-        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ccport_delegate","arguments":{"profile":"codex","prompt":"fixture prompt","cwd":cwd}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ccport_delegate","arguments":{"profile":"glm","prompt":"fixture prompt","cwd":cwd}}}),
     ] {
         writeln!(input, "{packet}").unwrap();
     }
@@ -127,7 +127,7 @@ printf '{"type":"result","result":"trusted launcher","is_error":false}\n'
 "#,
     );
     let shared = f.root().join(".claude");
-    let isolated = f.root().join("xdg-config/cc-port/claude/profiles/codex");
+    let isolated = f.root().join("xdg-config/cc-port/claude/profiles/glm");
     fs::create_dir(&shared).unwrap();
     fs::create_dir_all(&isolated).unwrap();
     fs::write(shared.join("settings.json"), json!({
@@ -328,7 +328,7 @@ fn bundled_skill_install_uses_each_scope_and_explicit_replacement() {
     };
     status(&f.exec(&["skills", "install", "../unknown"]), 2);
     for scope in ["project", "user"] {
-        status(&install(&["--scope", scope, "--profile", "codex"]), 2);
+        status(&install(&["--scope", scope, "--profile", "openai"]), 2);
     }
     assert!(!f.root().join(".claude").exists());
 
@@ -370,7 +370,7 @@ fn bundled_skill_install_uses_each_scope_and_explicit_replacement() {
         String::from_utf8_lossy(&initialized.stdout)
             .contains("ccport skills install ccport-agents")
     );
-    for (name, arguments) in [("codex", &[][..]), ("glm", &["--profile", "glm"][..])] {
+    for (name, arguments) in [("openai", &[][..]), ("glm", &["--profile", "glm"][..])] {
         let mut args = vec!["--scope", "profile"];
         args.extend_from_slice(arguments);
         status(&install(&args), 0);
@@ -490,14 +490,14 @@ fn profile_selection_and_mutating_commands_preserve_boundaries() {
     let env = f
         .command()
         .args(["profiles", "show", "--json"])
-        .env("CCPORT_PROFILE", "codex")
+        .env("CCPORT_PROFILE", "openai")
         .output()
         .unwrap();
-    assert_eq!(json(&env, 0)["profile"], "codex");
+    assert_eq!(json(&env, 0)["profile"], "openai");
     let explicit = f
         .command()
         .args(["profiles", "show", "glm", "--json"])
-        .env("CCPORT_PROFILE", "codex")
+        .env("CCPORT_PROFILE", "openai")
         .output()
         .unwrap();
     assert_eq!(json(&explicit, 0)["profile"], "glm");
@@ -547,17 +547,33 @@ fn json_errors_and_env_credential_never_emit_secret_values() {
 }
 
 #[test]
-fn codex_baseline_and_default_file_auth_are_offline_without_a_store() {
+fn openai_status_and_catalog_are_offline_without_a_store() {
     let f = Fixture::new();
     let baseline = json(&f.exec(&["models", "--json"]), 0);
-    assert!(
-        baseline["models"].as_array().unwrap().iter().any(
-            |model| model["provider"] == "codex" && model["availability"] == "needs_credential"
-        )
-    );
+    assert_eq!(baseline["profile"], "openai");
+    assert!(baseline["models"].as_array().unwrap().is_empty());
     let auth = json(&f.exec(&["auth", "status", "--json"]), 2);
-    assert_eq!(auth["checks"][0]["source"], "file");
+    assert_eq!(auth["checks"][0]["source"], "siwc");
     assert_eq!(auth["checks"][0]["code"], "missing_credential");
+    for key in [
+        "client_registered",
+        "granted_scopes_present",
+        "chatgpt_tokens_use_direct",
+        "resource_invoke_granted",
+    ] {
+        assert_ne!(auth["checks"][0][key], true);
+        assert!(auth["checks"][0].get(key).is_some(), "missing {key}");
+    }
+    for key in [
+        "client_id",
+        "sub",
+        "email",
+        "access_token",
+        "refresh_token",
+        "scope",
+    ] {
+        assert!(auth["checks"][0].get(key).is_none(), "unexpected {key}");
+    }
     let stub = f.script(
         "claude",
         "#!/bin/sh\nprintf unexpected > \"$HOME/started\"\nexit 99\n",
@@ -572,6 +588,171 @@ fn codex_baseline_and_default_file_auth_are_offline_without_a_store() {
     assert!(!f.root().join("started").exists());
     assert!(!f.root().join("xdg-state").exists());
     assert!(!f.root().join("xdg-cache").exists());
+}
+
+#[test]
+fn siwc_managed_launch_and_delegation_keep_tokens_local_and_bind_resume() {
+    use serde_json::json;
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+        sync::mpsc,
+        time::{Duration, SystemTime},
+    };
+
+    let f = Fixture::new();
+    f.init_profiles();
+    let siwc = f.root().join("xdg-state/cc-port/siwc");
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let write_state = |kind: &str, document: Value| {
+        let dir = siwc.join(kind);
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .unwrap();
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(dir.join("openai.json"))
+            .unwrap();
+        serde_json::to_writer(file, &document).unwrap();
+    };
+    let account = |client_id: &str, generation: &str, sub: char| {
+        let digest = sub.to_string().repeat(64);
+        write_state(
+            "registrations",
+            json!({"client_id":client_id,"sub_digest":digest,"generation":generation}),
+        );
+        write_state(
+            "sessions",
+            json!({
+                "client_id":client_id,"sub_digest":digest,"issuer":"https://auth.openai.com",
+                "access":"fixture-access-only-in-store","refresh":"fixture-refresh-only-in-store",
+                "expires_at":{"seconds":now-1,"nanos":0},"observed_at":{"seconds":now,"nanos":0},
+                "granted_scopes":["chatgpt.tokens.use.direct","resource.invoke"],"revision":1
+            }),
+        );
+        write_state(
+            "models",
+            json!({
+                "client_id":client_id,"sub_digest":digest,"registration_generation":generation,
+                "observed_at":{"seconds":now,"nanos":0},"models":[
+                    {"slug":"gpt-fixture-z","display_name":"First published model"},
+                    {"slug":"gpt-fixture-a","display_name":"Second published model"}
+                ]
+            }),
+        );
+    };
+    account(
+        "oaiapp_fixture_a",
+        "11111111-2222-3333-4444-555555555555",
+        'a',
+    );
+    let catalog = json(&f.exec(&["models", "--json"]), 0);
+    assert_eq!(catalog["models"][0]["id"], "openai:gpt-fixture-z");
+    assert_eq!(
+        catalog["models"][0]["display_name"],
+        "First published model"
+    );
+    // An expired access token can be refreshed on demand; startup only reads the local catalog.
+    assert_eq!(catalog["models"][0]["availability"], "needs_credential");
+
+    let stub = f.script("claude", r#"#!/bin/sh
+set -eu
+[ "$ANTHROPIC_MODEL" = 'openai:gpt-fixture-z' ]
+[ "$ANTHROPIC_AUTH_TOKEN" = 'ccport-local-proxy' ]
+[ -z "${OPENAI_API_KEY-}${SIWC_ACCESS_TOKEN-}${ANTHROPIC_API_KEY-}" ]
+case "$ANTHROPIC_BASE_URL" in http://127.0.0.1:*) ;; *) exit 8 ;; esac
+case "$ANTHROPIC_CUSTOM_HEADERS" in 'x-ccport-key: '?*) ;; *) exit 9 ;; esac
+printf '.' >> "$HOME/managed-launches"
+printf '{"type":"result","result":"fixture result","session_id":"aaaa1111-2222-3333-4444-555555555555","is_error":false}\n'
+"#);
+    let command = || {
+        let mut cmd = f.command();
+        cmd.env("CCPORT_CLAUDE_BIN", &stub)
+            .env("OPENAI_API_KEY", "fixture-parent-credential")
+            .env("SIWC_ACCESS_TOKEN", "fixture-parent-siwc-credential");
+        cmd
+    };
+    let out = command().args(["-p", "fixture prompt"]).output().unwrap();
+    status(&out, 0);
+    let banner = String::from_utf8(out.stderr).unwrap();
+    assert!(banner.contains("Using ChatGPT plan"));
+    assert!(banner.contains("https://chatgpt.com/settings/usage"));
+
+    let mut server = Running(
+        command()
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut input = server.0.stdin.take().unwrap();
+    let stdout = server.0.stdout.take().unwrap();
+    let (send, receive) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if send.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let next = || -> Value {
+        serde_json::from_str(
+            &receive
+                .recv_timeout(Duration::from_secs(8))
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let call = |id, session: Option<&str>| {
+        let mut arguments = json!({"profile":"openai","prompt":"fixture prompt"});
+        if let Some(session) = session {
+            arguments["session_id"] = json!(session);
+        }
+        json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"ccport_delegate","arguments":arguments}})
+    };
+    let payload = |value: Value| -> Value {
+        serde_json::from_str(value["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    for packet in [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        call(2, None),
+    ] {
+        writeln!(input, "{packet}").unwrap();
+    }
+    assert_eq!(next()["id"], 1);
+    let first = payload(next());
+    assert_eq!(first["text"], "fixture result", "{first}");
+    let session = first["session_id"].as_str().unwrap();
+    writeln!(input, "{}", call(3, Some(session))).unwrap();
+    assert_eq!(payload(next())["session_id"], session);
+
+    account(
+        "oaiapp_fixture_b",
+        "66666666-2222-3333-4444-555555555555",
+        'b',
+    );
+    writeln!(input, "{}", call(4, Some(session))).unwrap();
+    assert_eq!(
+        payload(next())["error"]["code"],
+        "unknown_delegation_session"
+    );
+    assert_eq!(fs::read(f.root().join("managed-launches")).unwrap(), b"...");
+    drop(input);
+    assert_eq!(child_exit(&mut server).code(), Some(0));
+    reader.join().unwrap();
+    f.assert_temp_clean();
 }
 
 #[test]
@@ -639,12 +820,7 @@ fn glm_key_login_and_logout_modify_only_the_owned_file_store() {
         &f.exec(&["auth", "status", "--profile", "glm", "--json"]),
         2,
     );
-    for (profile, source) in [
-        ("glm", "env"),
-        ("glm", "opencode"),
-        ("codex", "codex-cli"),
-        ("mixed", "claude-cli"),
-    ] {
+    for (profile, source) in [("glm", "env"), ("glm", "opencode"), ("mixed", "claude-cli")] {
         let provider = if source == "claude-cli" {
             "claude"
         } else {
@@ -729,7 +905,7 @@ printf 'direct fixture\n'
     assert_eq!(result.stdout, b"direct fixture\n");
     assert!(!f.root().join("xdg-state").exists());
     f.assert_temp_clean();
-    status(&run(&["launch", "--profile", "codex", "--direct"]), 2);
+    status(&run(&["launch", "--profile", "openai", "--direct"]), 2);
     status(&run(&["launch", "--profile", "mixed", "--direct"]), 2);
     status(
         &run(&[
@@ -791,7 +967,7 @@ exit 17
             .args([
                 "launch",
                 "--profile",
-                "codex",
+                "glm",
                 "--config-mode",
                 "ephemeral",
                 "--",
@@ -815,7 +991,7 @@ exit 17
     f.assert_temp_clean();
     let sharing = f
         .command()
-        .args(["launch", "--config-mode", "ephemeral"])
+        .args(["launch", "--profile", "glm", "--config-mode", "ephemeral"])
         .env("CCPORT_CLAUDE_BIN", &stub)
         .env("CCPORT_SHARE_SESSIONS", "1")
         .output()
@@ -879,7 +1055,8 @@ fn runtime_launch_uses_loopback_and_inherits_stdio_without_vendor_secrets() {
     f.init_profiles();
     let stub = f.script("claude", r#"#!/bin/sh
 set -eu
-[ -z "${ANTHROPIC_AUTH_TOKEN-}${ANTHROPIC_API_KEY-}${CLAUDE_CODE_OAUTH_TOKEN-}${CCPORT_GLM_API_KEY-}${OPENAI_API_KEY-}${_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL-}" ]
+[ "$ANTHROPIC_AUTH_TOKEN" = 'ccport-local-proxy' ]
+[ -z "${ANTHROPIC_API_KEY-}${CLAUDE_CODE_OAUTH_TOKEN-}${CCPORT_GLM_API_KEY-}${OPENAI_API_KEY-}${_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL-}" ]
 case "$ANTHROPIC_CUSTOM_HEADERS" in 'x-ccport-key: '?*) ;; *) exit 7 ;; esac
 [ "$NO_PROXY" = '127.0.0.1,localhost,example.test,other.test' ]
 [ "$no_proxy" = "$NO_PROXY" ]
@@ -893,6 +1070,7 @@ exit 23
 "#);
     let command = || {
         let mut cmd = f.command();
+        cmd.env("CCPORT_PROFILE", "glm");
         cmd.args(["-p", "argv fixture"])
             .env("CCPORT_CLAUDE_BIN", &stub)
             .env("ANTHROPIC_AUTH_TOKEN", "dummy-not-to-export")
@@ -967,7 +1145,7 @@ fn serve_writes_private_state_and_removes_it_on_term() {
     f.init_profiles();
     let mut process = Running(
         f.command()
-            .args(["serve", "--port", "0"])
+            .args(["serve", "--profile", "glm", "--port", "0"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -1037,6 +1215,7 @@ while :; do /bin/sleep 0.1; done
         );
         let mut process = Running(
             f.command()
+                .env("CCPORT_PROFILE", "glm")
                 .env("CCPORT_CLAUDE_BIN", stub)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -1159,6 +1338,38 @@ fn drain_pty(master: &mut fs::File, output: &mut Vec<u8>) {
 }
 
 #[test]
+fn openai_login_requires_foreground_consent_before_oauth_or_writes() {
+    let f = Fixture::new();
+    f.init_profiles();
+    let args = ["auth", "login", "--provider", "openai"];
+    let noninteractive = f.exec(&args);
+    status(&noninteractive, 2);
+    assert!(String::from_utf8_lossy(&noninteractive.stderr).contains("foreground terminal"));
+    for (answer, code) in [(&b"no\n"[..], 2), (&b"\x03"[..], 130)] {
+        let mut command = f.command();
+        command.args(args);
+        let (mut child, mut master) = PtyChild::spawn(&command);
+        let mut output = Vec::new();
+        until(|| {
+            drain_pty(&mut master, &mut output);
+            String::from_utf8_lossy(&output)
+                .contains("Type 'Continue with ChatGPT'")
+                .then_some(())
+        });
+        assert!(String::from_utf8_lossy(&output).contains("https://chatgpt.com/settings/usage"));
+        master.write_all(answer).unwrap();
+        assert_eq!(
+            child.exit(&mut master, &mut output),
+            code,
+            "{}",
+            String::from_utf8_lossy(&output)
+        );
+        assert!(!String::from_utf8_lossy(&output).contains("auth.openai.com"));
+        assert!(!f.root().join("xdg-state/cc-port/siwc").exists());
+    }
+}
+
+#[test]
 fn glm_terminal_login_reads_without_echo_and_restores_it() {
     use std::os::fd::AsRawFd;
 
@@ -1238,6 +1449,7 @@ exit 29
 "#,
     );
     let mut command = f.command();
+    command.env("CCPORT_PROFILE", "glm");
     command.env("CCPORT_CLAUDE_BIN", stub);
     let (mut child, mut master) = PtyChild::spawn(&command);
     let addr = until(|| {
@@ -1270,9 +1482,12 @@ exit 29
 fn explicit_remote_commands_report_missing_auth_and_unsupported_without_provider_calls() {
     let f = Fixture::new();
     f.init_profiles();
-    let offline = json(&f.exec(&["models", "--json"]), 0);
+    let offline = json(&f.exec(&["models", "--profile", "glm", "--json"]), 0);
     assert_eq!(offline["refresh_requested"], false);
-    let refreshed = json(&f.exec(&["models", "--refresh", "--json"]), 0);
+    let refreshed = json(
+        &f.exec(&["models", "--profile", "glm", "--refresh", "--json"]),
+        0,
+    );
     assert_eq!(refreshed["refresh_requested"], true);
     assert!(
         refreshed["models"]
@@ -1309,18 +1524,19 @@ fn launch_resolves_models_and_forwards_explicit_claude_options() {
     let launch = |args: &[&str]| {
         fixture
             .command()
+            .env("CCPORT_PROFILE", "glm")
             .args(args)
             .env("CCPORT_CLAUDE_BIN", &stub)
             .output()
             .unwrap()
     };
-    let result = launch(&["--model", "gpt-6.2-sol", "--dangerously-skip-permissions"]);
+    let result = launch(&["--model", "glm:glm-5.4", "--dangerously-skip-permissions"]);
     status(&result, 0);
     let output = String::from_utf8(result.stdout).unwrap();
     let argv: Vec<_> = output.lines().collect();
     assert!(
         argv.windows(2)
-            .any(|pair| pair == ["--model", "codex:gpt-6.2-sol"])
+            .any(|pair| pair == ["--model", "glm:glm-5.4"])
     );
     assert_eq!(argv.last(), Some(&"--dangerously-skip-permissions"));
 
@@ -1350,7 +1566,7 @@ fn launch_resolves_models_and_forwards_explicit_claude_options() {
         "--allowedTools",
         "Read",
         "--model",
-        "gpt-6.2-sol",
+        "glm:glm-5.4",
         "Bash",
     ]);
     status(&result, 0);
@@ -1358,7 +1574,7 @@ fn launch_resolves_models_and_forwards_explicit_claude_options() {
     assert!(output.lines().collect::<Vec<_>>().ends_with(&[
         "--allowedTools",
         "Read",
-        "--model=codex:gpt-6.2-sol",
+        "--model=glm:glm-5.4",
         "Bash"
     ]));
     assert!(!output.contains("skip-permissions"));
@@ -1393,24 +1609,24 @@ printf '%s' "$header" > "$HOME/fixture-only-ingress"
         call(3, json!({"profile":"mixed","prompt":"fixture prompt"})),
         call(
             4,
-            json!({"profile":"codex","prompt":"fixture prompt","cwd":"/"}),
+            json!({"profile":"glm","prompt":"fixture prompt","cwd":"/"}),
         ),
         call(
             5,
-            json!({"profile":"codex","prompt":"fixture prompt","session_id":session}),
+            json!({"profile":"glm","prompt":"fixture prompt","session_id":session}),
         ),
-        call(6, json!({"profile":"codex","prompt":"fixture prompt"})),
+        call(6, json!({"profile":"glm","prompt":"fixture prompt"})),
         call(
             7,
-            json!({"profile":"codex","prompt":"fixture prompt","session_id":session}),
+            json!({"profile":"glm","prompt":"fixture prompt","session_id":session}),
         ),
         call(
             8,
-            json!({"profile":"codex","prompt":"fixture prompt","dangerously_skip_permissions":true}),
+            json!({"profile":"glm","prompt":"fixture prompt","dangerously_skip_permissions":true}),
         ),
         call(
             9,
-            json!({"profile":"codex","prompt":"fixture prompt","model":"--dangerously-skip-permissions"}),
+            json!({"profile":"glm","prompt":"fixture prompt","model":"--dangerously-skip-permissions"}),
         ),
     ];
     let mut child = f
@@ -1453,7 +1669,7 @@ printf '%s' "$header" > "$HOME/fixture-only-ingress"
         )
         .unwrap()
     };
-    assert_eq!(payload(2)["error"]["code"], "invalid_delegation_profile");
+    assert_eq!(payload(2)["error"]["code"], "mixed_consent_required");
     assert_eq!(payload(3)["error"]["code"], "invalid_delegation_cwd");
     assert_eq!(payload(4)["error"]["code"], "unknown_delegation_session");
     assert_eq!(payload(5)["text"], "first [redacted]");
@@ -1465,53 +1681,35 @@ printf '%s' "$header" > "$HOME/fixture-only-ingress"
 }
 
 #[test]
-fn profiles_import_only_whitelisted_bash_values_without_accessing_old_state() {
+fn legacy_config_is_rejected_without_migrating_credentials() {
     let f = Fixture::new();
-    let old = f.root().join("old");
-    fs::create_dir(&old).unwrap();
-    fs::write(old.join("history.jsonl"), "legacy fixture").unwrap();
-    let result = f
-        .command()
-        .args(["profiles", "init", "--from-bash"])
-        .env("CCPORT_CONFIG_DIR", &old)
-        .env("CCPORT_MODEL", "gpt-fixture")
-        .env("CCPORT_EFFORT", "high")
-        .env("CCPORT_COMPACT_WINDOW", "80000")
-        .env("CCPORT_DEFAULT_FABLE_MODEL", "codex:gpt-6.2-astra")
-        .env("CCPORT_DEFAULT_OPUS_MODEL", "codex:gpt-6.2-sol")
-        .env("CCPORT_DEFAULT_SONNET_MODEL", "codex:gpt-6-sol")
-        .env("CCPORT_DEFAULT_HAIKU_MODEL", "codex:gpt-6-luna")
-        .env("ANTHROPIC_AUTH_TOKEN", "dummy-never-import-provider-key")
-        .output()
-        .unwrap();
-    status(&result, 0);
-    let contents = fs::read_to_string(f.config()).unwrap();
-    let config: toml::Value = toml::from_str(&contents).unwrap();
-    assert_eq!(config["claude_root"].as_str(), old.to_str());
-    let profile = config["profiles"]["codex"]["bash_import"]
-        .as_table()
-        .unwrap();
-    assert!(
-        profile
-            .values()
-            .any(|value| value.as_str() == Some("gpt-fixture"))
-    );
-    let slots = &config["profiles"]["codex"]["slots"];
-    for (name, id) in [
-        ("fable", "codex:gpt-6.2-astra"),
-        ("opus", "codex:gpt-6.2-sol"),
-        ("sonnet", "codex:gpt-6-sol"),
-        ("haiku", "codex:gpt-6-luna"),
-    ] {
-        assert_eq!(slots[name].as_str(), Some(id));
-    }
-    assert!(!contents.contains("dummy-never-import-provider-key"));
-    assert_eq!(
-        fs::read_to_string(old.join("history.jsonl")).unwrap(),
-        "legacy fixture"
-    );
+    f.init_profiles();
+    let original = "schema_version = 1\ndefault_profile = 'codex'\n";
+    fs::write(f.config(), original).unwrap();
+    let old = f.root().join(".codex/auth.json");
+    fs::create_dir_all(old.parent().unwrap()).unwrap();
+    fs::write(&old, "unusable legacy fixture").unwrap();
+    let observed = json(&f.exec(&["auth", "status", "--json"]), 2);
+    assert_eq!(observed["error"]["code"], "config_migration_required");
+    assert_eq!(fs::read_to_string(&old).unwrap(), "unusable legacy fixture");
+    assert_eq!(fs::read_to_string(f.config()).unwrap(), original);
+    assert!(!f.root().join("xdg-state").exists());
     status(&f.exec(&["profiles", "init", "--from-bash"]), 2);
-    assert_eq!(fs::read_to_string(f.config()).unwrap(), contents);
+    status(
+        &f.exec(&["auth", "login", "--provider", "openai", "--device"]),
+        2,
+    );
+    status(
+        &f.exec(&[
+            "auth",
+            "status",
+            "--provider",
+            "openai",
+            "--source",
+            "codex-cli",
+        ]),
+        2,
+    );
 }
 
 #[test]
@@ -1577,26 +1775,20 @@ done
         assert!(rejected.stdout.is_empty());
     }
 
-    for from_env in [false, true] {
+    for (profile, args) in [
+        (None, &["serve", "--port", "0"][..]),
+        (Some("mixed"), &["serve"][..]),
+        (None, &["serve", "--profile", "openai"][..]),
+    ] {
         let mut server = command();
-        server
-            .args(["serve", "--port", "0"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if from_env {
-            status(&f.exec(&["profiles", "set-default", "codex"]), 0);
-            server.env("CCPORT_PROFILE", "mixed");
+        server.args(args);
+        if let Some(profile) = profile {
+            server.env("CCPORT_PROFILE", profile);
         }
-        let mut process = Running(server.spawn().unwrap());
-        let instances = f.root().join("xdg-state/cc-port/instances");
-        let meta = until(|| {
-            let instance = fs::read_dir(&instances).ok()?.next()?.ok()?.path();
-            let bytes = fs::read(instance.join("meta.json")).ok()?;
-            serde_json::from_slice::<Value>(&bytes).ok()
-        });
-        assert_eq!(meta["profile"], "mixed");
-        send_signal(&process, libc::SIGTERM);
-        assert_eq!(child_exit(&mut process).code(), Some(0));
+        let rejected = server.output().unwrap();
+        status(&rejected, 2);
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("ccport serve"));
+        assert!(!f.root().join("xdg-state/cc-port/instances").exists());
     }
 
     let mut blocked_config = parsed;
@@ -1658,9 +1850,9 @@ fn mixed_named_slots_reach_the_child_and_allow_only_catalog_models() {
     let f = Fixture::new();
     f.init_profiles();
     let assigned = [
-        ("fable", "codex:gpt-6.2-astra"),
+        ("fable", "glm:glm-5.3"),
         ("opus", "claude-opus-5-5"),
-        ("sonnet", "codex:gpt-6.2-sol"),
+        ("sonnet", "glm:glm-5.4"),
         ("haiku", "glm:glm-5.4"),
     ];
     let mut config: toml::Value = toml::from_str(&fs::read_to_string(f.config()).unwrap()).unwrap();
@@ -1680,8 +1872,8 @@ fn mixed_named_slots_reach_the_child_and_allow_only_catalog_models() {
 
     let stub = f.script("claude", r#"#!/bin/sh
 set -eu
-[ "$ANTHROPIC_MODEL" = 'codex:gpt-6.2-sol' ]
-[ "$ANTHROPIC_SMALL_FAST_MODEL" = 'codex:gpt-6-luna' ]
+[ "$ANTHROPIC_MODEL" = 'glm:glm-5.4' ]
+[ "$ANTHROPIC_SMALL_FAST_MODEL" = 'glm:glm-5.3' ]
 [ -z "${CLAUDE_CODE_SUBAGENT_MODEL-}${CCPORT_DEFAULT_FABLE_MODEL-}" ]
 printf '%s\n' "$ANTHROPIC_DEFAULT_FABLE_MODEL" "$ANTHROPIC_DEFAULT_OPUS_MODEL" "$ANTHROPIC_DEFAULT_SONNET_MODEL" "$ANTHROPIC_DEFAULT_HAIKU_MODEL" "$CLAUDE_CODE_MAX_CONTEXT_TOKENS" "$CLAUDE_CODE_AUTO_COMPACT_WINDOW"
 "#);
@@ -1709,20 +1901,25 @@ printf '%s\n' "$ANTHROPIC_DEFAULT_FABLE_MODEL" "$ANTHROPIC_DEFAULT_OPUS_MODEL" "
     check_output(
         command("mixed")
             .env("CCPORT_DEFAULT_FABLE_MODEL", "glm:glm-5.4")
-            .env("CCPORT_DEFAULT_OPUS_MODEL", "codex:gpt-6.2-sol")
+            .env("CCPORT_DEFAULT_OPUS_MODEL", "glm:glm-5.4")
             .env("CCPORT_DEFAULT_SONNET_MODEL", "claude-opus-5-5")
             .env("CCPORT_DEFAULT_HAIKU_MODEL", "glm:glm-5.3")
             .output()
             .unwrap(),
         [
             "glm:glm-5.4",
-            "codex:gpt-6.2-sol",
+            "glm:glm-5.4",
             "claude-opus-5-5",
             "glm:glm-5.3",
         ],
     );
     for (profile, env, id, slot) in [
-        ("codex", "CCPORT_DEFAULT_OPUS_MODEL", "glm:glm-5.4", "opus"),
+        (
+            "glm",
+            "CCPORT_DEFAULT_OPUS_MODEL",
+            "claude-opus-5-5",
+            "opus",
+        ),
         (
             "mixed",
             "CCPORT_DEFAULT_HAIKU_MODEL",
@@ -1759,6 +1956,7 @@ done
     );
     let launch = f
         .command()
+        .env("CCPORT_PROFILE", "glm")
         .args(["-p", "fixture hook"])
         .env("CCPORT_CLAUDE_BIN", stub)
         .env("CCPORT_DELEGATION_AGENTS", "worker")
@@ -1776,6 +1974,7 @@ done
     let invoke = |bytes: &[u8]| {
         let mut child = f
             .command()
+            .env("CCPORT_PROFILE", "glm")
             .args(["__hook", "delegation"])
             .env("CCPORT_DELEGATION_POLICY", "1")
             .env("CCPORT_DELEGATION_AGENTS", "worker")
@@ -1825,6 +2024,7 @@ fn launch_diagnoses_invalid_shared_dotfile_without_leaking_its_path_or_contents(
     let stub = fixture.script("claude", "#!/bin/sh\nexit 89\n");
     let output = fixture
         .command()
+        .env("CCPORT_PROFILE", "glm")
         .args(["-p", "fixture"])
         .env("CCPORT_CLAUDE_BIN", stub)
         .output()

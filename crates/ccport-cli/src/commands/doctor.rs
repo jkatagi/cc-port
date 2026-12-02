@@ -93,7 +93,7 @@ pub(crate) async fn run(
             message: "Local proxy diagnostics failed",
         }),
     }
-    for (check, _) in auth::collect(runtime, policy, None, app.clock).await? {
+    for (check, _, _) in auth::collect(runtime, policy, None, app.clock).await? {
         checks.push(check);
     }
     let catalog_result = match catalog {

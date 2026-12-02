@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use ccport_proxy::{
     AuthAction, AuthEvent, AuthObserver, CatalogSnapshot, CredentialBinding, CredentialMode,
     CredentialProfileId, CredentialSource, CredentialState, CredentialValue, DEFAULT_LISTEN_ADDR,
-    EffortId, Freshness, ImagePruning, IngressKey, ListenSpec, ModelAvailability,
+    EffortId, Freshness, ImagePruning, IngressKey, ListenSpec, LogoutOptions, ModelAvailability,
     ModelCapabilities, ModelEntry, ModelLane, ModelResolver, ModelSource, ModelVisibility,
     ProbeRequest, ProfileName, ProfileRoutingPolicy, ProviderId, ProxyConfig, ProxyErrorKind,
     ProxyRuntime, PublicModelId, ReasoningPortability, ResolveError, ResolveOptions, RoutingMode,
@@ -17,8 +17,8 @@ fn credential(value: &str) -> CredentialProfileId {
 fn binding(provider: ProviderId) -> CredentialBinding {
     let (profile, source) = match provider {
         ProviderId::Claude => ("claude-client", CredentialSource::ClaudeClient),
-        ProviderId::Codex => (
-            "codex-owned",
+        ProviderId::OpenAi => (
+            "openai-owned",
             CredentialSource::Owned {
                 backend: ccport_proxy::OwnedBackend::File,
             },
@@ -42,7 +42,6 @@ fn policy(provider: ProviderId) -> ProfileRoutingPolicy {
         aliases: BTreeMap::new(),
         reasoning: ReasoningPortability::Off,
         images: ImagePruning::Off,
-        openai_surface: false,
     }
 }
 
@@ -51,7 +50,6 @@ fn runtime_config(credentials: Vec<CredentialBinding>) -> RuntimeConfig {
     let mut config = RuntimeConfig::new(StatePaths {
         state_dir: root.join("state"),
         diagnostics_dir: root.join("diagnostics"),
-        codex_models_cache: Some(root.join("models_cache.json")),
     });
     config.credentials = credentials;
     config
@@ -78,7 +76,7 @@ fn model(id: &str, upstream_id: &str, visibility: ModelVisibility) -> ModelEntry
 #[test]
 fn validates_names_and_model_namespaces() {
     assert!(ProfileName::new("mixed").is_ok());
-    assert!(ProfileName::new("codex-alt_1").is_ok());
+    assert!(ProfileName::new("openai-alt_1").is_ok());
     for bad in [
         "",
         "serve",
@@ -94,14 +92,15 @@ fn validates_names_and_model_namespaces() {
     assert!(EffortId::new("ultra").is_ok());
     assert!(EffortId::new("ultracode").is_err());
     assert!(PublicModelId::new("gpt-unqualified").is_err());
-    assert!(PublicModelId::new("codex:gpt-5.5.fast").is_ok());
-    assert!(PublicModelId::new("codex:../escape").is_err());
+    assert!(PublicModelId::new("openai:gpt-5.5.fast").is_ok());
+    assert!(PublicModelId::new("codex:gpt-5.5.fast").is_err());
+    assert!(PublicModelId::new("openai:../escape").is_err());
     assert!(PublicModelId::new("unknown:gpt-5.5").is_err());
 }
 
 #[test]
 fn policy_rejects_unbound_and_cross_provider_aliases() {
-    let mut route = policy(ProviderId::Codex);
+    let mut route = policy(ProviderId::OpenAi);
     assert!(route.validate().is_ok());
     route.aliases.insert(
         "gpt-compat".into(),
@@ -117,13 +116,11 @@ fn policy_rejects_unbound_and_cross_provider_aliases() {
         .bindings
         .insert(ProviderId::Glm, credential("glm-env"));
     assert!(route.validate().is_ok());
-    route.openai_surface = true;
-    assert!(route.validate().is_err());
 }
 
 #[test]
 fn catalog_has_stable_routes_and_does_not_invent_ids() {
-    let listed = model("codex:gpt-listed", "gpt-listed", ModelVisibility::Listed);
+    let listed = model("openai:gpt-listed", "gpt-listed", ModelVisibility::Listed);
     let hidden = model("glm:glm-hidden", "glm-hidden", ModelVisibility::Hidden);
     let snapshot = CatalogSnapshot::new(
         9,
@@ -135,7 +132,7 @@ fn catalog_has_stable_routes_and_does_not_invent_ids() {
     assert_eq!(resolver.generation(), 9);
     assert_eq!(resolver.entries()[0], listed);
     assert_eq!(resolver.resolve("gpt-listed").unwrap(), &listed);
-    assert_eq!(resolver.resolve("codex:gpt-listed").unwrap(), &listed);
+    assert_eq!(resolver.resolve("openai:gpt-listed").unwrap(), &listed);
     assert_eq!(
         resolver.resolve("glm:glm-hidden"),
         Err(ResolveError::UnknownModel)
@@ -196,10 +193,10 @@ fn ingress_and_credential_debug_never_print_secrets() {
 
 #[test]
 fn rejects_duplicate_bindings_and_wrong_provider_credential_sources() {
-    let codex = binding(ProviderId::Codex);
-    assert!(ProxyRuntime::new(runtime_config(vec![codex.clone(), codex])).is_err());
+    let openai = binding(ProviderId::OpenAi);
+    assert!(ProxyRuntime::new(runtime_config(vec![openai.clone(), openai])).is_err());
     let mut glm = binding(ProviderId::Glm);
-    glm.provider = ProviderId::Codex;
+    glm.provider = ProviderId::OpenAi;
     assert!(ProxyRuntime::new(runtime_config(vec![glm])).is_err());
 
     let mut glm = binding(ProviderId::Glm);
@@ -223,24 +220,29 @@ impl AuthObserver for NoAuthEvents {
 #[tokio::test]
 async fn providers_keep_credential_management_separate() {
     let runtime = ProxyRuntime::new(runtime_config(vec![
-        binding(ProviderId::Codex),
+        binding(ProviderId::OpenAi),
         binding(ProviderId::Glm),
         binding(ProviderId::Claude),
     ]))
     .unwrap();
-    let codex = policy(ProviderId::Codex);
+    let openai = policy(ProviderId::OpenAi);
     let glm = policy(ProviderId::Glm);
 
-    let config = ProxyConfig::new(codex.clone(), IngressKey::generate().unwrap());
+    let config = ProxyConfig::new(openai.clone(), IngressKey::generate().unwrap());
     assert!(matches!(config.bind, ListenSpec::Address(addr) if addr == DEFAULT_LISTEN_ADDR));
+    assert_eq!(
+        runtime.start(config).await.unwrap_err().code(),
+        "siwc_standalone_serve_forbidden"
+    );
+    let config = ProxyConfig::for_managed_launch(openai.clone(), IngressKey::generate().unwrap());
     let mut handle = runtime.start(config).await.unwrap();
     assert_eq!(handle.addr().ip(), DEFAULT_LISTEN_ADDR.ip());
     assert_ne!(handle.addr().port(), 0);
-    assert!(!handle.catalog().entries().is_empty());
+    assert!(handle.catalog().entries().is_empty());
     assert!(
-        !runtime
+        runtime
             .catalog(&ResolveOptions {
-                routing: codex.clone()
+                routing: openai.clone()
             })
             .await
             .unwrap()
@@ -263,7 +265,7 @@ async fn providers_keep_credential_management_separate() {
     handle.shutdown(Duration::from_secs(1)).await.unwrap();
     assert_eq!(
         runtime
-            .prepare_glm_direct(&codex, "glm:glm-5.4")
+            .prepare_glm_direct(&openai, "glm:glm-5.4")
             .await
             .unwrap_err()
             .kind(),
@@ -278,15 +280,15 @@ async fn providers_keep_credential_management_separate() {
         ProxyErrorKind::MissingCredential
     );
 
-    let codex_probe = ProbeRequest {
-        routing: codex,
-        provider: ProviderId::Codex,
+    let openai_probe = ProbeRequest {
+        routing: openai,
+        provider: ProviderId::OpenAi,
         model: None,
         explicitly_authorized: false,
         timeout: Duration::from_secs(1),
     };
     assert_eq!(
-        runtime.probe(codex_probe).await.unwrap_err().kind(),
+        runtime.probe(openai_probe).await.unwrap_err().kind(),
         ProxyErrorKind::InvalidConfiguration
     );
     let status = runtime.auth_status(&credential("glm-env")).await.unwrap();
@@ -302,7 +304,7 @@ async fn providers_keep_credential_management_separate() {
     );
     assert_eq!(
         runtime
-            .auth_logout(&credential("glm-env"))
+            .auth_logout(&credential("glm-env"), LogoutOptions::default())
             .await
             .unwrap_err()
             .kind(),
@@ -312,7 +314,7 @@ async fn providers_keep_credential_management_separate() {
         runtime
             .auth_login(
                 &credential("claude-client"),
-                AuthAction::CodexDevice,
+                AuthAction::OpenAiSiwcBrowser,
                 Arc::new(NoAuthEvents),
                 ShutdownSignal::new()
             )

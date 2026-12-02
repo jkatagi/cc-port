@@ -21,7 +21,6 @@ fn source(mode: CredentialMode) -> &'static str {
     match mode {
         CredentialMode::Owned(ccport_proxy::OwnedBackend::File) => "file",
         CredentialMode::Owned(ccport_proxy::OwnedBackend::Keychain) => "keychain",
-        CredentialMode::CodexCliReadOnly => "codex-cli",
         CredentialMode::OpenCodeGlmReadOnly => "opencode",
         CredentialMode::EphemeralGlm => "env",
         CredentialMode::ClaudeClient => "claude-cli",
@@ -71,7 +70,11 @@ fn state(status: &CredentialStatus, clock: &dyn Clock) -> (Check, &'static str) 
             message,
             provider: Some(status.provider.as_str()),
         },
-        source(status.mode),
+        if status.provider == ProviderId::OpenAi {
+            "siwc"
+        } else {
+            source(status.mode)
+        },
     )
 }
 
@@ -80,7 +83,7 @@ pub(crate) async fn collect(
     policy: &ProfileRoutingPolicy,
     provider: Option<ProviderId>,
     clock: &dyn Clock,
-) -> Result<Vec<(Check, Option<&'static str>)>> {
+) -> Result<Vec<(Check, Option<&'static str>, Option<CredentialStatus>)>> {
     if provider.is_some_and(|p| !policy.bindings.contains_key(&p)) {
         return Err(CliError::invalid(
             "provider_not_in_profile",
@@ -96,7 +99,7 @@ pub(crate) async fn collect(
         let result = match runtime.auth_status(id).await {
             Ok(status) => {
                 let (check, src) = state(&status, clock);
-                (check, Some(src))
+                (check, Some(src), Some(status))
             }
             Err(err) if err.kind() == ProxyErrorKind::NotImplemented => (
                 Check {
@@ -105,6 +108,7 @@ pub(crate) async fn collect(
                     provider: Some(p.as_str()),
                     message: "Status checks are not yet available for this credential source",
                 },
+                None,
                 None,
             ),
             Err(err) if err.kind() == ProxyErrorKind::MissingCredential => (
@@ -115,6 +119,7 @@ pub(crate) async fn collect(
                     message: "Set up credentials first",
                 },
                 None,
+                None,
             ),
             Err(_) => (
                 Check {
@@ -123,6 +128,7 @@ pub(crate) async fn collect(
                     provider: Some(p.as_str()),
                     message: "Could not check credential status",
                 },
+                None,
                 None,
             ),
         };
@@ -142,7 +148,7 @@ pub(crate) async fn run(
     let mut text = String::new();
     let checks: Vec<_> = checks
         .into_iter()
-        .map(|(check, source)| {
+        .map(|(check, source, status)| {
             use std::fmt::Write;
             let _ = writeln!(
                 text,
@@ -151,16 +157,84 @@ pub(crate) async fn run(
                 check.message,
                 source.map_or_else(String::new, |src| format!(" ({src})"))
             );
-            (check, source)
+            if check.provider == Some("openai") {
+                let label = |value: Option<bool>| match value {
+                    Some(true) => "yes",
+                    Some(false) => "no",
+                    None => "unknown",
+                };
+                let _ = writeln!(text, "  Client registered: {}; granted scopes reported: {}; ChatGPT plan use: {}; resource access: {}",
+                    label(status.as_ref().and_then(|s| s.client_registered)),
+                    label(status.as_ref().and_then(|s| s.granted_scopes_present)),
+                    label(status.as_ref().and_then(|s| s.chatgpt_tokens_use_direct)),
+                    label(status.as_ref().and_then(|s| s.resource_invoke_granted)),
+                );
+                let _ = writeln!(text, "  Manage usage: https://chatgpt.com/settings/usage");
+            }
+            (check, source, status)
         })
         .collect();
-    let output: Vec<_> = checks.iter().map(|(check, source)| json!({ "provider": check.provider, "source": source, "code": check.code, "status": check.status, "message": check.message })).collect();
-    let checks: Vec<_> = checks.into_iter().map(|(check, _)| check).collect();
+    let output: Vec<_> = checks
+        .iter()
+        .map(|(check, source, status)| {
+            let mut item = json!({ "provider": check.provider, "source": source, "code": check.code, "status": check.status, "message": check.message });
+            if check.provider == Some(ProviderId::OpenAi.as_str()) {
+                item["client_registered"] = json!(status.as_ref().and_then(|s| s.client_registered));
+                item["granted_scopes_present"] = json!(status.as_ref().and_then(|s| s.granted_scopes_present));
+                item["chatgpt_tokens_use_direct"] = json!(status.as_ref().and_then(|s| s.chatgpt_tokens_use_direct));
+                item["resource_invoke_granted"] = json!(status.as_ref().and_then(|s| s.resource_invoke_granted));
+                item["credential_state"] = json!(status.as_ref().map(|s| format!("{:?}", s.state).to_lowercase()));
+            }
+            item
+        })
+        .collect();
+    let checks: Vec<_> = checks.into_iter().map(|(check, _, _)| check).collect();
     Ok(Response::display(
         json_output,
         json!({"schema_version": 1, "profile": policy.name.as_str(), "checks": output}),
         text,
         checks_exit(&checks),
+    ))
+}
+
+#[cfg(unix)]
+async fn confirm_siwc_privacy(signals: &mut crate::launch::supervise::Signals) -> Result<()> {
+    use std::io::IsTerminal;
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        return Err(CliError::invalid(
+            "auth_terminal_required",
+            "Sign-in requires a foreground terminal for the privacy notice and consent",
+        ));
+    }
+    cancellable_terminal(signals, |cancel| {
+        let terminal = open_input_terminal().map_err(|_| CliError::invalid(
+            "auth_terminal_required",
+            "Sign-in requires a foreground terminal for the privacy notice and consent",
+        ))?;
+        // SAFETY: Discard only input queued before the notice on this live terminal.
+        retry_terminal_call(|| unsafe { libc::tcflush(terminal.as_raw_fd(), libc::TCIFLUSH) })
+            .map_err(|_| input_failed())?;
+        let mut prompt = &terminal;
+        writeln!(prompt, "cc-port sends your input to OpenAI and uses your ChatGPT plan allowance. Optional ChatGPT credits may also be involved.")
+            .and_then(|()| writeln!(prompt, "Credentials are stored locally under this user account's cc-port state directory (siwc/). Manage app limits at https://chatgpt.com/settings/usage. You can disconnect cc-port in ChatGPT Settings."))
+            .and_then(|()| writeln!(prompt, "Type 'Continue with ChatGPT' to continue:"))
+            .and_then(|()| prompt.flush())
+            .map_err(|_| input_failed())?;
+        let mut answer = [0; 64];
+        let n = read_terminal_line(&terminal, &cancel, &mut answer)?;
+        if matches!(&answer[..n], b"Continue with ChatGPT\n" | b"Continue with ChatGPT\r\n") {
+            Ok(())
+        } else {
+            Err(CliError::invalid("auth_consent_required", "Sign-in was cancelled because consent was not given"))
+        }
+    }).await
+}
+
+#[cfg(not(unix))]
+async fn confirm_siwc_privacy(_: &mut crate::launch::supervise::Signals) -> Result<()> {
+    Err(CliError::invalid(
+        "auth_terminal_required",
+        "Sign-in requires a supported foreground terminal",
     ))
 }
 
@@ -179,17 +253,6 @@ impl AuthObserver for TerminalAuthObserver {
                     stderr,
                     "Open this URL in your browser to authenticate (shown only in this terminal):\n{}",
                     url.expose_secret()
-                );
-            }
-            AuthEvent::Device {
-                verification_uri,
-                user_code,
-            } => {
-                let _ = writeln!(
-                    stderr,
-                    "Open this URL and enter the device code (shown only in this terminal):\nURL: {}\nCode: {}",
-                    verification_uri.expose_secret(),
-                    user_code.expose_secret()
                 );
             }
             AuthEvent::Progress { code } => {
@@ -317,8 +380,16 @@ async fn read_glm_key(stdin_flag: bool) -> Result<SecretString> {
 #[cfg(unix)]
 async fn read_glm_terminal() -> Result<SecretString> {
     let mut signals = crate::launch::supervise::Signals::new()?;
+    cancellable_terminal(&mut signals, read_glm_terminal_blocking).await
+}
+
+#[cfg(unix)]
+async fn cancellable_terminal<T: Send + 'static>(
+    signals: &mut crate::launch::supervise::Signals,
+    read: impl FnOnce(io::PipeReader) -> Result<T> + Send + 'static,
+) -> Result<T> {
     let (cancel_reader, cancel_writer) = io::pipe().map_err(|_| input_failed())?;
-    let mut reader = tokio::task::spawn_blocking(move || read_glm_terminal_blocking(cancel_reader));
+    let mut reader = tokio::task::spawn_blocking(move || read(cancel_reader));
     let signal = tokio::select! {
         biased;
         signal = signals.next() => signal,
@@ -331,19 +402,24 @@ async fn read_glm_terminal() -> Result<SecretString> {
 }
 
 #[cfg(unix)]
-fn read_glm_terminal_blocking(cancel: io::PipeReader) -> Result<SecretString> {
+fn open_input_terminal() -> io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let terminal = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .custom_flags(libc::O_NONBLOCK)
-        .open("/dev/tty")
-        .map_err(|_| input_failed())?;
+        .open("/dev/tty")?;
     // SAFETY: Only queries a live terminal descriptor and the current process group.
     if unsafe { libc::tcgetpgrp(terminal.as_raw_fd()) != libc::getpgrp() } {
-        return Err(input_failed());
+        return Err(io::Error::other("not the foreground terminal"));
     }
+    Ok(terminal)
+}
+
+#[cfg(unix)]
+fn read_glm_terminal_blocking(cancel: io::PipeReader) -> Result<SecretString> {
+    let terminal = open_input_terminal().map_err(|_| input_failed())?;
     let no_echo = NoEchoGuard::enable(terminal.as_fd()).map_err(|_| {
         CliError::failure(
             "terminal_echo_control_failed",
@@ -354,24 +430,29 @@ fn read_glm_terminal_blocking(cancel: io::PipeReader) -> Result<SecretString> {
     writeln!(prompt, "Enter your GLM API key (input will not be shown):")
         .and_then(|()| prompt.flush())
         .map_err(|_| input_failed())?;
-    let result = poll_glm_key(&terminal, &cancel);
+    let mut buffer = [0_u8; MAX_GLM_KEY_BYTES + 3];
+    let result = read_terminal_line(&terminal, &cancel, &mut buffer)
+        .and_then(|n| parse_glm_key_line(&buffer[..n]));
     drop(no_echo);
     let _ = writeln!(prompt);
     result
 }
 
 #[cfg(unix)]
-fn poll_glm_key(mut terminal: &std::fs::File, cancel: &io::PipeReader) -> Result<SecretString> {
-    let mut buffer = [0_u8; MAX_GLM_KEY_BYTES + 3];
+fn read_terminal_line(
+    mut terminal: &std::fs::File,
+    cancel: &io::PipeReader,
+    buffer: &mut [u8],
+) -> Result<usize> {
     let mut used = 0;
     loop {
-        wait_glm_input(terminal.as_fd(), cancel.as_fd())?;
+        wait_terminal_input(terminal.as_fd(), cancel.as_fd())?;
         match terminal.read(&mut buffer[used..]) {
-            Ok(0) => return parse_glm_key_line(&buffer[..used]),
+            Ok(0) => return Ok(used),
             Ok(n) => {
                 used += n;
                 if buffer[..used].contains(&b'\n') || used == buffer.len() {
-                    return parse_glm_key_line(&buffer[..used]);
+                    return Ok(used);
                 }
             }
             Err(error)
@@ -388,7 +469,7 @@ fn poll_glm_key(mut terminal: &std::fs::File, cancel: &io::PipeReader) -> Result
 }
 
 #[cfg(unix)]
-fn wait_glm_input(terminal: BorrowedFd<'_>, cancel: BorrowedFd<'_>) -> Result<()> {
+fn wait_terminal_input(terminal: BorrowedFd<'_>, cancel: BorrowedFd<'_>) -> Result<()> {
     let tty = terminal.as_raw_fd();
     let cancel = cancel.as_raw_fd();
     let mut fds = [
@@ -423,7 +504,7 @@ fn wait_glm_input(terminal: BorrowedFd<'_>, cancel: BorrowedFd<'_>) -> Result<()
         #[cfg(target_os = "macos")]
         if fds[1].revents & libc::POLLNVAL != 0 {
             // If stdin was opened from /dev/tty, use select on the same terminal instead.
-            return select_glm_input(tty, cancel);
+            return select_terminal_input(tty, cancel);
         }
         return if fds[1].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
             Ok(())
@@ -434,7 +515,7 @@ fn wait_glm_input(terminal: BorrowedFd<'_>, cancel: BorrowedFd<'_>) -> Result<()
 }
 
 #[cfg(target_os = "macos")]
-fn select_glm_input(terminal: libc::c_int, cancel: libc::c_int) -> Result<()> {
+fn select_terminal_input(terminal: libc::c_int, cancel: libc::c_int) -> Result<()> {
     let fds = [terminal, cancel];
     if !fds
         .iter()
@@ -502,9 +583,6 @@ fn binding(
 fn require_owned(status: &CredentialStatus) -> Result<()> {
     let message = match status.mode {
         CredentialMode::Owned(_) => return Ok(()),
-        CredentialMode::CodexCliReadOnly => {
-            "codex-cli credentials are read-only. Run codex login to authenticate"
-        }
         CredentialMode::OpenCodeGlmReadOnly => {
             "OpenCode credentials are read-only. Authenticate with OpenCode"
         }
@@ -521,23 +599,25 @@ pub(crate) async fn login(
     runtime: &impl LocalRuntime,
     policy: &ProfileRoutingPolicy,
     provider: ProviderId,
-    device: bool,
     stdin: bool,
 ) -> Result<Response> {
     let id = binding(policy, provider)?;
     let before = runtime.auth_status(id).await?;
     require_owned(&before)?;
-    if provider == ProviderId::Codex {
+    let mut signals = crate::launch::supervise::Signals::new()?;
+    if provider == ProviderId::OpenAi {
+        if before.client_registered != Some(true) {
+            confirm_siwc_privacy(&mut signals).await?;
+        }
         terminal_output().map_err(|_| {
             CliError::invalid(
                 "auth_terminal_required",
-                "Use a terminal to display the authentication URL or device code",
+                "Use a terminal to display the authentication URL",
             )
         })?;
     }
     let action = match provider {
-        ProviderId::Codex if device => AuthAction::CodexDevice,
-        ProviderId::Codex => AuthAction::CodexBrowser,
+        ProviderId::OpenAi => AuthAction::OpenAiSiwcBrowser,
         ProviderId::Glm => AuthAction::GlmApiKey(read_glm_key(stdin).await?),
         _ => {
             return Err(CliError::invalid(
@@ -546,46 +626,94 @@ pub(crate) async fn login(
             ));
         }
     };
-    let mut signals = crate::launch::supervise::Signals::new()?;
+    tokio::select! {
+        biased;
+        signal = signals.next() => return Err(auth_interrupted(signal)),
+        () = std::future::ready(()) => (),
+    }
     let cancel = ShutdownSignal::new();
     let observer: Arc<dyn AuthObserver> = Arc::new(TerminalAuthObserver);
     let operation = runtime.auth_login(id, action, observer, cancel.clone());
     tokio::pin!(operation);
-    tokio::select! {
+    let signal = tokio::select! {
+        biased;
+        signal = signals.next() => signal,
         result = &mut operation => {
             let status = result?;
             let (check, _) = state(&status, &crate::platform::SystemClock);
             let text = format!("{}: Authentication status: {}\n", provider.as_str(), check.message);
             let exit = checks_exit(std::slice::from_ref(&check));
-            Ok(Response::display(false, json!({"schema_version": 1, "provider": provider.as_str(), "code": check.code, "status": check.status}), text, exit))
+            return Ok(Response::display(false, json!({"schema_version": 1, "provider": provider.as_str(), "code": check.code, "status": check.status}), text, exit));
         }
-        signal = signals.next() => {
-            cancel.cancel();
-            let result = tokio::time::timeout(std::time::Duration::from_secs(3), &mut operation).await;
-            if matches!(result, Ok(Ok(status)) if status.state == CredentialState::Usable) {
-                return Ok(Response::display(false, json!({"schema_version": 1, "provider": provider.as_str(), "status": "usable"}), "Authentication completed before the interruption.\n", 0));
-            }
-            Err(auth_interrupted(signal))
-        }
+    };
+    cancel.cancel();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(3), &mut operation).await;
+    if matches!(result, Ok(Ok(status)) if status.state == CredentialState::Usable) {
+        return Ok(Response::display(
+            false,
+            json!({"schema_version": 1, "provider": provider.as_str(), "status": "usable"}),
+            "Authentication completed before the interruption.\n",
+            0,
+        ));
     }
+    Err(auth_interrupted(signal))
 }
 
 pub(crate) async fn logout(
     runtime: &impl LocalRuntime,
     policy: &ProfileRoutingPolicy,
     provider: ProviderId,
+    forget_registration: bool,
 ) -> Result<Response> {
     let id = binding(policy, provider)?;
     let before = runtime.auth_status(id).await?;
     require_owned(&before)?;
-    let status = runtime.auth_logout(id).await?;
-    let text = format!(
-        "{}: Removed local credentials managed by ccport. Credentials in running processes and upstream sessions will not be revoked.\n",
-        provider.as_str()
-    );
+    let outcome = runtime
+        .auth_logout(
+            id,
+            ccport_proxy::LogoutOptions {
+                forget_registration,
+            },
+        )
+        .await?;
+    if provider != ProviderId::OpenAi {
+        return Ok(Response::display(
+            false,
+            json!(null),
+            format!(
+                "{}: Removed local credentials managed by ccport. Credentials in running processes and upstream sessions will not be revoked.\n",
+                provider.as_str()
+            ),
+            0,
+        ));
+    }
+    let mut text = if outcome.already_signed_out {
+        String::from("openai: Already signed out locally.\n")
+    } else if outcome.local_session_cleared {
+        String::from("openai: Local session cleared.\n")
+    } else {
+        String::from("openai: Local session removal was not confirmed.\n")
+    };
+    if outcome.remote_revoked {
+        text.push_str("The upstream session was revoked.\n");
+    } else if !outcome.already_signed_out {
+        text.push_str("Warning: upstream revocation was not confirmed.\n");
+    }
+    text.push_str("To remove the app connection, disconnect cc-port in ChatGPT Settings.\n");
+    if outcome.registration_forgotten {
+        text.push_str("The local registration was forgotten.\n");
+    }
     Ok(Response::display(
         false,
-        json!({"schema_version": 1, "provider": provider.as_str(), "status": format!("{:?}", status.state), "warning": "Credentials in running processes and upstream sessions will not be revoked"}),
+        json!({
+            "schema_version": 1,
+            "provider": provider.as_str(),
+            "remote_revoked": outcome.remote_revoked,
+            "local_session_cleared": outcome.local_session_cleared,
+            "registration_forgotten": outcome.registration_forgotten,
+            "already_signed_out": outcome.already_signed_out,
+            "warning": if outcome.remote_revoked || outcome.already_signed_out { serde_json::Value::Null } else { json!("Upstream revocation was not confirmed") }
+        }),
         text,
         0,
     ))

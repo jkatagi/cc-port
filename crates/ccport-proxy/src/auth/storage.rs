@@ -3,10 +3,8 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, UNIX_EPOCH},
 };
 
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 
@@ -41,9 +39,6 @@ pub(crate) fn make_store(
                 Err(StoreError::Unavailable)
             }
         }
-        CredentialSource::CodexCliReadOnly { auth_file } => Ok(Arc::new(CodexReadOnlyStore {
-            auth_file: auth_file.clone(),
-        })),
         CredentialSource::OpenCodeGlmReadOnly { auth_file } => {
             Ok(Arc::new(OpenCodeGlmReadOnlyStore {
                 auth_file: auth_file.clone(),
@@ -94,22 +89,6 @@ impl CredentialStore for FileStore {
         let revision = CredentialRevision(expected.map_or(1, |value| value.0.saturating_add(1)));
         if let Some(value) = next {
             let disk = match value {
-                CredentialValue::Codex {
-                    access,
-                    refresh,
-                    account_id,
-                    expires_at,
-                } => DiskCredential {
-                    revision: revision.0,
-                    kind: "codex".into(),
-                    access: access.expose_secret().to_owned(),
-                    refresh: refresh.expose_secret().to_owned(),
-                    account_id,
-                    expires_at_secs: expires_at
-                        .duration_since(UNIX_EPOCH)
-                        .map_err(|_| StoreError::InvalidFormat)?
-                        .as_secs(),
-                },
                 CredentialValue::Glm(key) if crate::auth::valid_glm_bearer(key.expose_secret()) => {
                     DiskCredential {
                         revision: revision.0,
@@ -120,7 +99,9 @@ impl CredentialStore for FileStore {
                         expires_at_secs: 0,
                     }
                 }
-                CredentialValue::Glm(_) => return Err(StoreError::InvalidFormat),
+                CredentialValue::Glm(_) | CredentialValue::OpenAiSiwc { .. } => {
+                    return Err(StoreError::InvalidFormat);
+                }
             };
             self.write_atomic(key, &disk)?;
         } else if self.path(key).exists() {
@@ -227,22 +208,6 @@ impl CredentialStore for KeychainStore {
         }
         let revision = CredentialRevision(expected.map_or(1, |value| value.0.saturating_add(1)));
         let record = match next {
-            Some(CredentialValue::Codex {
-                access,
-                refresh,
-                account_id,
-                expires_at,
-            }) => DiskCredential {
-                revision: revision.0,
-                kind: "codex".into(),
-                access: access.expose_secret().to_owned(),
-                refresh: refresh.expose_secret().to_owned(),
-                account_id,
-                expires_at_secs: expires_at
-                    .duration_since(UNIX_EPOCH)
-                    .map_err(|_| StoreError::InvalidFormat)?
-                    .as_secs(),
-            },
             Some(CredentialValue::Glm(key))
                 if crate::auth::valid_glm_bearer(key.expose_secret()) =>
             {
@@ -255,7 +220,9 @@ impl CredentialStore for KeychainStore {
                     expires_at_secs: 0,
                 }
             }
-            Some(CredentialValue::Glm(_)) => return Err(StoreError::InvalidFormat),
+            Some(CredentialValue::Glm(_) | CredentialValue::OpenAiSiwc { .. }) => {
+                return Err(StoreError::InvalidFormat);
+            }
             None => {
                 let account = keychain_account(&self.lock_dir, key);
                 match security_framework::passwords::delete_generic_password(
@@ -313,17 +280,6 @@ fn decode_disk(bytes: &[u8]) -> Result<StoredCredential, StoreError> {
         return Err(StoreError::InvalidFormat);
     }
     match disk.kind.as_str() {
-        "codex" => Ok(StoredCredential {
-            revision: CredentialRevision(disk.revision),
-            value: CredentialValue::Codex {
-                access: SecretString::from(disk.access),
-                refresh: SecretString::from(disk.refresh),
-                account_id: disk.account_id,
-                expires_at: UNIX_EPOCH
-                    .checked_add(Duration::from_secs(disk.expires_at_secs))
-                    .ok_or(StoreError::InvalidFormat)?,
-            },
-        }),
         "glm" if crate::auth::valid_glm_bearer(&disk.access) => Ok(StoredCredential {
             revision: CredentialRevision(disk.revision),
             value: CredentialValue::Glm(SecretString::from(disk.access)),
@@ -332,48 +288,8 @@ fn decode_disk(bytes: &[u8]) -> Result<StoredCredential, StoreError> {
     }
 }
 
-struct CodexReadOnlyStore {
-    auth_file: PathBuf,
-}
-
 struct OpenCodeGlmReadOnlyStore {
     auth_file: PathBuf,
-}
-
-impl CredentialStore for CodexReadOnlyStore {
-    fn load(&self, _: &CredentialProfileId) -> Result<Option<StoredCredential>, StoreError> {
-        let file = match open_existing_private_or_user_file(&self.auth_file) {
-            Ok(file) => file,
-            Err(StoreError::Unavailable)
-                if fs::symlink_metadata(&self.auth_file)
-                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
-        };
-        let metadata = file.metadata().map_err(map_io)?;
-        if !is_private_file(&metadata) || metadata.len() > 1024 * 1024 {
-            return Err(StoreError::InvalidFormat);
-        }
-        let mut bytes = Vec::with_capacity(metadata.len() as usize);
-        file.take(1024 * 1024 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(map_io)?;
-        if bytes.len() > 1024 * 1024 {
-            return Err(StoreError::InvalidFormat);
-        }
-        parse_codex_auth(&bytes).map(Some)
-    }
-
-    fn compare_and_swap(
-        &self,
-        _: &CredentialProfileId,
-        _: Option<CredentialRevision>,
-        _: Option<CredentialValue>,
-    ) -> Result<CredentialRevision, StoreError> {
-        Err(StoreError::ReadOnly)
-    }
 }
 
 impl CredentialStore for OpenCodeGlmReadOnlyStore {
@@ -425,63 +341,6 @@ fn parse_opencode_glm_auth(bytes: &[u8]) -> Result<StoredCredential, StoreError>
         revision: CredentialRevision(1),
         value: CredentialValue::Glm(SecretString::from(key.to_owned())),
     })
-}
-
-#[derive(Deserialize)]
-struct CodexAuth {
-    tokens: Option<CodexTokens>,
-    access_token: Option<String>,
-    account_id: Option<String>,
-    expires_at: Option<u64>,
-}
-
-#[derive(Deserialize)]
-struct CodexTokens {
-    access_token: Option<String>,
-    account_id: Option<String>,
-    expires_at: Option<u64>,
-}
-
-fn parse_codex_auth(bytes: &[u8]) -> Result<StoredCredential, StoreError> {
-    let auth: CodexAuth = serde_json::from_slice(bytes).map_err(|_| StoreError::InvalidFormat)?;
-    let access = auth
-        .tokens
-        .as_ref()
-        .and_then(|tokens| tokens.access_token.as_ref())
-        .or(auth.access_token.as_ref())
-        .filter(|token| !token.is_empty())
-        .ok_or(StoreError::InvalidFormat)?;
-    let account_id = auth
-        .tokens
-        .as_ref()
-        .and_then(|tokens| tokens.account_id.clone())
-        .or(auth.account_id);
-    let expires = auth
-        .tokens
-        .as_ref()
-        .and_then(|tokens| tokens.expires_at)
-        .or(auth.expires_at)
-        .or_else(|| jwt_exp(access));
-    let expires_at = expires
-        .and_then(|seconds| UNIX_EPOCH.checked_add(Duration::from_secs(seconds)))
-        .ok_or(StoreError::InvalidFormat)?;
-    Ok(StoredCredential {
-        revision: CredentialRevision(1),
-        value: CredentialValue::Codex {
-            access: SecretString::from(access.clone()),
-            // Do not retrieve, save, or use refresh tokens managed by the CLI.
-            refresh: SecretString::from(String::new()),
-            account_id,
-            expires_at,
-        },
-    })
-}
-
-fn jwt_exp(token: &str) -> Option<u64> {
-    let payload = token.split('.').nth(1)?;
-    let bytes = URL_SAFE_NO_PAD.decode(payload).ok()?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    value.get("exp")?.as_u64()
 }
 
 pub(crate) fn try_process_lock(dir: &Path, identity: &str) -> Result<Option<FileLock>, StoreError> {
@@ -712,27 +571,5 @@ mod tests {
                 Err(StoreError::InvalidFormat)
             ));
         }
-    }
-
-    #[test]
-    fn codex_parser_does_not_retain_refresh_secret() {
-        let json = br#"{"tokens":{"access_token":"access-value","refresh_token":"must-not-be-read","account_id":"acct","expires_at":2000000000}}"#;
-        let stored = parse_codex_auth(json).unwrap();
-        let CredentialValue::Codex {
-            access,
-            refresh,
-            account_id,
-            expires_at,
-        } = stored.value
-        else {
-            panic!("Codex value expected");
-        };
-        assert_eq!(access.expose_secret(), "access-value");
-        assert!(refresh.expose_secret().is_empty());
-        assert_eq!(account_id.as_deref(), Some("acct"));
-        assert_eq!(
-            expires_at.duration_since(UNIX_EPOCH).unwrap().as_secs(),
-            2_000_000_000
-        );
     }
 }

@@ -6,10 +6,10 @@ use std::{
 
 use axum::{body::Body, response::Response};
 use futures_util::StreamExt;
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::{ProviderId, ProxyError, ReasoningPortability};
+use crate::{ProviderId, ProxyError};
 
 const DEFAULT_CAPACITY: usize = 4096;
 const MAX_CAPACITY: usize = 65_536;
@@ -18,7 +18,6 @@ const MAX_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_STREAM_BYTES: usize = 4 * 1024 * 1024;
 const MAX_FRAME_BYTES: usize = 256 * 1024;
 const MAX_OBSERVED_BLOCKS: usize = 1024;
-const MAX_SUMMARY_BYTES: usize = 32 * 1024;
 
 /// A replay scope meaningful only within a listener and containing no secrets.
 #[derive(Clone, Debug)]
@@ -59,8 +58,6 @@ impl Default for HistoryLimits {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum RecordKind {
     Native,
-    CodexSummary,
-    PortableCodexSummary,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -75,7 +72,7 @@ struct LedgerState {
     records: VecDeque<Entry>,
 }
 
-/// A listener-scoped ledger that stores only fingerprints of server-originated blocks and summaries.
+/// A listener-scoped ledger that stores only fingerprints of server-originated blocks.
 pub struct HistoryLedger {
     key: [u8; 32],
     limits: HistoryLimits,
@@ -108,21 +105,6 @@ impl HistoryLedger {
         })
     }
 
-    /// Call only after a trusted Codex summary event is complete and assembled.
-    /// Register the exact summary string sent to the client.
-    pub fn observe_codex_summary(&self, scope: &HistoryScope, summary: &str) -> bool {
-        if scope.provider != ProviderId::Codex
-            || summary.is_empty()
-            || summary.len() > MAX_SUMMARY_BYTES
-        {
-            return false;
-        }
-        let fingerprint = self.fingerprint(scope, RecordKind::CodexSummary, summary.as_bytes());
-        let portable =
-            self.fingerprint(scope, RecordKind::PortableCodexSummary, summary.as_bytes());
-        self.insert(fingerprint) && self.insert(portable)
-    }
-
     /// Registers a native content block from an explicitly trusted upstream response.
     pub fn observe_native_block(&self, scope: &HistoryScope, block: &Value) -> bool {
         if !is_reasoning_block(block) {
@@ -139,31 +121,6 @@ impl HistoryLedger {
         &self,
         scope: Option<&HistoryScope>,
         request: &mut Value,
-        portability: ReasoningPortability,
-    ) -> Result<bool, &'static str> {
-        self.transform_inner(scope, None, request, portability)
-    }
-
-    /// Makes summaries portable across models only when the Codex identity matches the current credential.
-    pub fn transform_with_codex_source(
-        &self,
-        target: Option<&HistoryScope>,
-        codex_credential: Option<[u8; 32]>,
-        request: &mut Value,
-        portability: ReasoningPortability,
-    ) -> Result<bool, &'static str> {
-        if codex_credential.is_none() {
-            return self.transform(target, request, portability);
-        }
-        self.transform_inner(target, codex_credential, request, portability)
-    }
-
-    fn transform_inner(
-        &self,
-        scope: Option<&HistoryScope>,
-        codex_credential: Option<[u8; 32]>,
-        request: &mut Value,
-        portability: ReasoningPortability,
     ) -> Result<bool, &'static str> {
         let Some(root) = request.as_object_mut() else {
             return Err("history_request_not_object");
@@ -176,12 +133,7 @@ impl HistoryLedger {
                 };
                 match content {
                     Value::Array(blocks) => {
-                        changed |= self.transform_block_list(
-                            scope,
-                            codex_credential,
-                            blocks,
-                            portability,
-                        )?;
+                        changed |= self.transform_block_list(scope, blocks)?;
                     }
                     Value::String(_) => {}
                     _ => return Err("history_content_invalid"),
@@ -191,8 +143,7 @@ impl HistoryLedger {
         if let Some(system) = root.get_mut("system") {
             match system {
                 Value::Array(blocks) => {
-                    changed |=
-                        self.transform_block_list(scope, codex_credential, blocks, portability)?;
+                    changed |= self.transform_block_list(scope, blocks)?;
                 }
                 Value::String(_) => {}
                 _ => return Err("history_system_invalid"),
@@ -224,14 +175,12 @@ impl HistoryLedger {
     fn transform_block_list(
         &self,
         scope: Option<&HistoryScope>,
-        codex_credential: Option<[u8; 32]>,
         blocks: &mut Vec<Value>,
-        portability: ReasoningPortability,
     ) -> Result<bool, &'static str> {
         let mut changed = false;
         let mut retained = Vec::with_capacity(blocks.len());
         for block in blocks.drain(..) {
-            match self.transform_block(scope, codex_credential, block, portability) {
+            match self.transform_block(scope, block) {
                 BlockResult::Keep(block) => retained.push(block),
                 BlockResult::Replace(block) => {
                     retained.push(block);
@@ -245,23 +194,9 @@ impl HistoryLedger {
         Ok(changed)
     }
 
-    fn transform_block(
-        &self,
-        scope: Option<&HistoryScope>,
-        codex_credential: Option<[u8; 32]>,
-        mut block: Value,
-        portability: ReasoningPortability,
-    ) -> BlockResult {
+    fn transform_block(&self, scope: Option<&HistoryScope>, mut block: Value) -> BlockResult {
         if is_unknown_provider_block(&block) {
             return BlockResult::Drop;
-        }
-        if has_codex_marker(&block) {
-            if self.verified_native(scope, &block) {
-                return BlockResult::Keep(block);
-            }
-            return self
-                .summary_replacement(scope, codex_credential, &block, portability)
-                .unwrap_or(BlockResult::Drop);
         }
         if is_opaque_block(&block) {
             return if self.verified_native(scope, &block) {
@@ -274,11 +209,6 @@ impl HistoryLedger {
             if self.verified_native(scope, &block) {
                 return BlockResult::Keep(block);
             }
-            if let Some(replacement) =
-                self.summary_replacement(scope, codex_credential, &block, portability)
-            {
-                return replacement;
-            }
             return BlockResult::Drop;
         }
         if is_tool_result(&block) {
@@ -287,9 +217,7 @@ impl HistoryLedger {
             }
             let nested_changed = if let Some(content) = block.get_mut("content") {
                 match content {
-                    Value::Array(blocks) => {
-                        self.transform_block_list(scope, codex_credential, blocks, portability)
-                    }
+                    Value::Array(blocks) => self.transform_block_list(scope, blocks),
                     Value::String(_) => Ok(false),
                     _ => return BlockResult::Error,
                 }
@@ -305,39 +233,6 @@ impl HistoryLedger {
         BlockResult::Keep(block)
     }
 
-    fn summary_replacement(
-        &self,
-        scope: Option<&HistoryScope>,
-        codex_credential: Option<[u8; 32]>,
-        block: &Value,
-        portability: ReasoningPortability,
-    ) -> Option<BlockResult> {
-        if portability != ReasoningPortability::VerifiedProviderSummary {
-            return None;
-        }
-        let scope = scope?;
-        let text = summary_text(block)?;
-        if text.is_empty() || text.len() > MAX_SUMMARY_BYTES {
-            return None;
-        }
-        let verified = self.contains(scope, RecordKind::CodexSummary, text.as_bytes())
-            || codex_credential.is_some_and(|credential| {
-                let source = HistoryScope::new(
-                    ProviderId::Codex,
-                    credential,
-                    &String::from_utf8_lossy(&scope.session),
-                    &String::from_utf8_lossy(&scope.model),
-                );
-                self.contains(&source, RecordKind::PortableCodexSummary, text.as_bytes())
-            });
-        verified.then(|| {
-            BlockResult::Replace(json!({
-                "type": "text",
-                "text": format!("<previous_reasoning>\n{text}\n</previous_reasoning>")
-            }))
-        })
-    }
-
     fn verified_native(&self, scope: Option<&HistoryScope>, block: &Value) -> bool {
         let (Some(scope), Ok(bytes)) = (scope, serde_json::to_vec(block)) else {
             return false;
@@ -348,25 +243,15 @@ impl HistoryLedger {
     fn fingerprint(&self, scope: &HistoryScope, kind: RecordKind, bytes: &[u8]) -> Fingerprint {
         let mut input = Vec::with_capacity(128 + bytes.len());
         input.extend_from_slice(b"ccport-history-v1\0");
-        input.push(match kind {
-            RecordKind::Native => 1,
-            RecordKind::CodexSummary => 2,
-            RecordKind::PortableCodexSummary => 3,
+        let RecordKind::Native = kind;
+        input.push(match scope.provider {
+            ProviderId::Claude => 1,
+            ProviderId::OpenAi => 2,
+            ProviderId::Glm => 3,
         });
-        if kind == RecordKind::PortableCodexSummary {
-            input.push(2);
-            append_len_prefixed(&mut input, &scope.credential);
-            append_len_prefixed(&mut input, &scope.session);
-        } else {
-            input.push(match scope.provider {
-                ProviderId::Claude => 1,
-                ProviderId::Codex => 2,
-                ProviderId::Glm => 3,
-            });
-            append_len_prefixed(&mut input, &scope.credential);
-            append_len_prefixed(&mut input, &scope.session);
-            append_len_prefixed(&mut input, &scope.model);
-        }
+        append_len_prefixed(&mut input, &scope.credential);
+        append_len_prefixed(&mut input, &scope.session);
+        append_len_prefixed(&mut input, &scope.model);
         append_len_prefixed(&mut input, bytes);
         Fingerprint(hmac_sha256(&self.key, &input))
     }
@@ -417,25 +302,6 @@ impl HistoryLedger {
     }
 
     pub fn wrap_response(self: &Arc<Self>, scope: HistoryScope, response: Response) -> Response {
-        self.wrap_response_mode(scope, response, false)
-    }
-
-    /// Records portable summaries only from successful Codex Responses-to-Messages conversions.
-    /// Call this dedicated path only for Codex's internal Messages conversion.
-    pub fn wrap_codex_messages_response(
-        self: &Arc<Self>,
-        scope: HistoryScope,
-        response: Response,
-    ) -> Response {
-        self.wrap_response_mode(scope, response, true)
-    }
-
-    fn wrap_response_mode(
-        self: &Arc<Self>,
-        scope: HistoryScope,
-        response: Response,
-        codex_messages: bool,
-    ) -> Response {
         let (parts, body) = response.into_parts();
         let successful = parts.status.is_success();
         let observer = Arc::clone(self);
@@ -459,7 +325,6 @@ impl HistoryLedger {
                 0usize,
                 false,
                 Vec::<Value>::new(),
-                Vec::<String>::new(),
                 false,
             ),
             move |(
@@ -469,7 +334,6 @@ impl HistoryLedger {
                 mut blocks,
                 mut disabled,
                 mut staged,
-                mut summaries,
                 mut complete,
             )| {
                 let observer = Arc::clone(&observer);
@@ -484,7 +348,6 @@ impl HistoryLedger {
                                     disabled = true;
                                     pending.clear();
                                     staged.clear();
-                                    summaries.clear();
                                 } else {
                                     pending.extend_from_slice(&bytes);
                                     if content_type.contains("text/event-stream") {
@@ -496,26 +359,20 @@ impl HistoryLedger {
                                             if frame.len() > MAX_FRAME_BYTES {
                                                 disabled = true;
                                                 staged.clear();
-                                                summaries.clear();
+
                                                 break;
                                             }
-                                            if !stage_sse_frame(
-                                                &frame,
-                                                codex_messages,
-                                                &mut staged,
-                                                &mut summaries,
-                                                &mut complete,
-                                            ) {
-                                                disabled = true;
-                                                staged.clear();
-                                                summaries.clear();
-                                                break;
-                                            }
-                                            if staged.len() + summaries.len() >= MAX_OBSERVED_BLOCKS
+                                            if !stage_sse_frame(&frame, &mut staged, &mut complete)
                                             {
                                                 disabled = true;
                                                 staged.clear();
-                                                summaries.clear();
+
+                                                break;
+                                            }
+                                            if staged.len() >= MAX_OBSERVED_BLOCKS {
+                                                disabled = true;
+                                                staged.clear();
+
                                                 break;
                                             }
                                         }
@@ -523,7 +380,6 @@ impl HistoryLedger {
                                             disabled = true;
                                             pending.clear();
                                             staged.clear();
-                                            summaries.clear();
                                         }
                                     } else if content_type.contains("application/json") {
                                         if expected_length.is_some_and(|length| total > length) {
@@ -535,7 +391,6 @@ impl HistoryLedger {
                                                     &observer,
                                                     &scope,
                                                     &pending,
-                                                    codex_messages,
                                                     &mut blocks,
                                                 )
                                             {
@@ -551,45 +406,24 @@ impl HistoryLedger {
                             }
                             Some((
                                 Ok(bytes),
-                                (
-                                    stream, pending, total, blocks, disabled, staged, summaries,
-                                    complete,
-                                ),
+                                (stream, pending, total, blocks, disabled, staged, complete),
                             ))
                         }
                         Some(Err(error)) => Some((
                             Err(error),
-                            (
-                                stream,
-                                pending,
-                                total,
-                                blocks,
-                                true,
-                                Vec::new(),
-                                Vec::new(),
-                                false,
-                            ),
+                            (stream, pending, total, blocks, true, Vec::new(), false),
                         )),
                         None => {
                             if !disabled && successful {
                                 if content_type.contains("text/event-stream") {
                                     if !pending.is_empty()
-                                        && !stage_sse_frame(
-                                            &pending,
-                                            codex_messages,
-                                            &mut staged,
-                                            &mut summaries,
-                                            &mut complete,
-                                        )
+                                        && !stage_sse_frame(&pending, &mut staged, &mut complete)
                                     {
                                         complete = false;
                                     }
                                     if complete {
                                         for block in staged {
                                             observer.observe_native_block(&scope, &block);
-                                        }
-                                        for summary in summaries {
-                                            observer.observe_codex_summary(&scope, &summary);
                                         }
                                     }
                                 } else if content_type.contains("application/json")
@@ -600,7 +434,6 @@ impl HistoryLedger {
                                         &observer,
                                         &scope,
                                         &pending,
-                                        codex_messages,
                                         &mut blocks,
                                     );
                                 }
@@ -651,22 +484,6 @@ fn has_opaque_artifact(value: &Value) -> bool {
             .is_some_and(|object| object.contains_key("encrypted_content"))
 }
 
-fn has_codex_marker(value: &Value) -> bool {
-    value.as_object().is_some_and(|object| {
-        [
-            "type",
-            "thinking",
-            "summary",
-            "signature",
-            "encrypted_content",
-            "provider_state",
-        ]
-        .iter()
-        .filter_map(|key| object.get(*key).and_then(Value::as_str))
-        .any(|text| text.starts_with("ccp:codex:v1:"))
-    })
-}
-
 fn is_unknown_provider_block(value: &Value) -> bool {
     let Some(kind) = value.get("type").and_then(Value::as_str) else {
         return false;
@@ -693,22 +510,6 @@ fn is_unknown_provider_block(value: &Value) -> bool {
 
 fn is_tool_result(value: &Value) -> bool {
     value.get("type").and_then(Value::as_str) == Some("tool_result")
-}
-
-fn summary_text(value: &Value) -> Option<&str> {
-    let kind = value.get("type")?.as_str()?;
-    if kind == "thinking" {
-        return value.get("thinking")?.as_str();
-    }
-    if kind == "reasoning" {
-        return value
-            .get("summary")?
-            .as_array()?
-            .iter()
-            .filter_map(|v| v.as_str())
-            .next();
-    }
-    None
 }
 
 fn tool_pairs_valid(request: &Value) -> bool {
@@ -782,13 +583,7 @@ fn find_sse_frame_end(pending: &[u8]) -> Option<(usize, usize)> {
     }
 }
 
-fn stage_sse_frame(
-    frame: &[u8],
-    codex_messages: bool,
-    staged: &mut Vec<Value>,
-    summaries: &mut Vec<String>,
-    complete: &mut bool,
-) -> bool {
+fn stage_sse_frame(frame: &[u8], staged: &mut Vec<Value>, complete: &mut bool) -> bool {
     let data = frame
         .split(|byte| *byte == b'\n')
         .filter_map(|line| line.strip_prefix(b"data:"))
@@ -816,86 +611,20 @@ fn stage_sse_frame(
     if event_type == "message_stop" || event_type == "response.completed" {
         *complete = true;
     }
-    if codex_messages {
-        if event_type == "content_block_start"
-            && let Some(text) = value
-                .pointer("/content_block/thinking")
-                .and_then(Value::as_str)
-            && !start_summary(summaries, text)
-        {
-            return false;
-        } else if event_type == "content_block_delta"
-            && let Some(text) = value.pointer("/delta/thinking").and_then(Value::as_str)
-            && !append_summary(summaries, text)
-        {
-            return false;
-        }
-    } else {
-        staged.extend(collect_native_blocks(&value));
-    }
+    staged.extend(collect_native_blocks(&value));
     true
-}
-
-fn start_summary(summaries: &mut Vec<String>, text: &str) -> bool {
-    if summaries.len() >= MAX_OBSERVED_BLOCKS {
-        return false;
-    }
-    summaries.push(String::new());
-    append_summary(summaries, text)
-}
-
-fn append_summary(summaries: &mut Vec<String>, text: &str) -> bool {
-    if text.is_empty() {
-        return true;
-    }
-    if text.len() > MAX_SUMMARY_BYTES {
-        return false;
-    }
-    if let Some(current) = summaries.last_mut() {
-        if current.len().saturating_add(text.len()) > MAX_SUMMARY_BYTES {
-            return false;
-        }
-        current.push_str(text);
-        return true;
-    }
-    if summaries.len() >= MAX_OBSERVED_BLOCKS {
-        return false;
-    }
-    summaries.push(text.to_string());
-    true
-}
-
-fn collect_thinking_text(value: &Value) -> Vec<String> {
-    value
-        .get("content")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|block| block.get("type").and_then(Value::as_str) == Some("thinking"))
-        .filter_map(|block| block.get("thinking").and_then(Value::as_str))
-        .filter(|text| !text.is_empty() && text.len() <= MAX_SUMMARY_BYTES)
-        .map(str::to_owned)
-        .collect()
 }
 
 fn observe_complete_json_response(
     ledger: &HistoryLedger,
     scope: &HistoryScope,
     body: &[u8],
-    codex_messages: bool,
     blocks: &mut usize,
 ) -> bool {
     let Ok(value) = serde_json::from_slice::<Value>(body) else {
         return false;
     };
-    if codex_messages {
-        let message = value.get("message").unwrap_or(&value);
-        for summary in collect_thinking_text(message) {
-            ledger.observe_codex_summary(scope, &summary);
-        }
-    } else {
-        observe_json_response(ledger, scope, &value, blocks);
-    }
+    observe_json_response(ledger, scope, &value, blocks);
     true
 }
 
@@ -961,20 +690,16 @@ mod tests {
         let ledger = ledger();
         let scope = make_scope(ProviderId::Claude, "s1");
         let mut request = json!({"messages":[{"role":"assistant","content":[
-            {"type":"thinking","thinking":"ccp:codex:v1:nonempty"},
+            {"type":"thinking","thinking":"foreign-opaque:nonempty"},
             {"type":"redacted_thinking","data":"x"},
-            {"type":"text","text":"ccp:codex:v1:ordinary text"},
+            {"type":"text","text":"foreign-opaque:ordinary text"},
             {"type":"text","text":"ordinary text mentioning <previous_reasoning>"}
         ]}]});
-        assert!(
-            ledger
-                .transform(Some(&scope), &mut request, ReasoningPortability::Off)
-                .unwrap()
-        );
+        assert!(ledger.transform(Some(&scope), &mut request).unwrap());
         assert_eq!(
             request["messages"][0]["content"],
             json!([
-                {"type":"text","text":"ccp:codex:v1:ordinary text"},
+                {"type":"text","text":"foreign-opaque:ordinary text"},
                 {"type":"text","text":"ordinary text mentioning <previous_reasoning>"}
             ])
         );
@@ -988,125 +713,21 @@ mod tests {
         assert!(ledger.observe_native_block(&scope, &block));
         let mut same = json!({"messages":[{"content":[block.clone()]}]});
         // Reuse a signed native block only within an exactly matching scope.
-        assert!(
-            !ledger
-                .transform(Some(&scope), &mut same, ReasoningPortability::Off)
-                .unwrap()
-        );
+        assert!(!ledger.transform(Some(&scope), &mut same).unwrap());
         let block = json!({"type":"reasoning","summary":["observed"]});
         assert!(ledger.observe_native_block(&scope, &block));
         let mut same = json!({"messages":[{"content":[block.clone()]}]});
-        assert!(
-            !ledger
-                .transform(Some(&scope), &mut same, ReasoningPortability::Off)
-                .unwrap()
-        );
+        assert!(!ledger.transform(Some(&scope), &mut same).unwrap());
         let mut foreign = json!({"messages":[{"content":[block]}]});
         assert!(
             ledger
-                .transform(
-                    Some(&make_scope(ProviderId::Claude, "s2")),
-                    &mut foreign,
-                    ReasoningPortability::Off
-                )
+                .transform(Some(&make_scope(ProviderId::Claude, "s2")), &mut foreign)
                 .unwrap()
         );
         std::thread::sleep(Duration::from_millis(25));
         let block = json!({"type":"reasoning","summary":["observed"]});
         let mut expired = json!({"messages":[{"content":[block]}]});
-        assert!(
-            ledger
-                .transform(Some(&scope), &mut expired, ReasoningPortability::Off)
-                .unwrap()
-        );
-    }
-
-    #[test]
-    fn verified_provider_summary_is_opt_in_and_scope_bound() {
-        let ledger = ledger();
-        let scope = make_scope(ProviderId::Codex, "s1");
-        assert!(ledger.observe_codex_summary(&scope, "verified summary"));
-        let block = json!({"type":"thinking","thinking":"verified summary"});
-        let mut off = json!({"messages":[{"content":[block.clone()]}]});
-        ledger
-            .transform(Some(&scope), &mut off, ReasoningPortability::Off)
-            .unwrap();
-        assert!(off["messages"][0]["content"].as_array().unwrap().is_empty());
-        let mut enabled = json!({"messages":[{"content":[block.clone()]}]});
-        ledger
-            .transform(
-                Some(&scope),
-                &mut enabled,
-                ReasoningPortability::VerifiedProviderSummary,
-            )
-            .unwrap();
-        assert_eq!(enabled["messages"][0]["content"][0]["type"], "text");
-        let mut foreign = json!({"messages":[{"content":[block]}]});
-        ledger
-            .transform(
-                Some(&make_scope(ProviderId::Codex, "other")),
-                &mut foreign,
-                ReasoningPortability::VerifiedProviderSummary,
-            )
-            .unwrap();
-        assert!(
-            foreign["messages"][0]["content"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn codex_summary_portability_requires_current_codex_identity_and_changes_payload() {
-        let ledger = ledger();
-        let source =
-            HistoryScope::new(ProviderId::Codex, [7; 32], "shared-session", "source-model");
-        assert!(ledger.observe_codex_summary(&source, "verified summary"));
-        let target = HistoryScope::new(ProviderId::Glm, [9; 32], "shared-session", "target-model");
-        let mut request = json!({"messages":[{"content":[{
-            "type":"thinking",
-            "thinking":"verified summary",
-            "signature":"discard-this",
-            "provider_state":"ccp:codex:v1:opaque"
-        }]}]});
-        assert!(
-            ledger
-                .transform_with_codex_source(
-                    Some(&target),
-                    Some([7; 32]),
-                    &mut request,
-                    ReasoningPortability::VerifiedProviderSummary,
-                )
-                .unwrap()
-        );
-        assert_eq!(
-            request["messages"][0]["content"],
-            json!([{
-                "type":"text",
-                "text":"<previous_reasoning>\nverified summary\n</previous_reasoning>"
-            }])
-        );
-
-        let mut wrong_identity = json!({"messages":[{"content":[{
-            "type":"thinking",
-            "thinking":"verified summary",
-            "provider_state":"ccp:codex:v1:opaque"
-        }]}]});
-        ledger
-            .transform_with_codex_source(
-                Some(&target),
-                Some([8; 32]),
-                &mut wrong_identity,
-                ReasoningPortability::VerifiedProviderSummary,
-            )
-            .unwrap();
-        assert!(
-            wrong_identity["messages"][0]["content"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
+        assert!(ledger.transform(Some(&scope), &mut expired).unwrap());
     }
 
     #[test]
@@ -1127,11 +748,7 @@ mod tests {
                 }]}
             ]
         });
-        assert!(
-            ledger
-                .transform(None, &mut request, ReasoningPortability::Off)
-                .unwrap()
-        );
+        assert!(ledger.transform(None, &mut request).unwrap());
         assert!(request["system"].as_array().unwrap().is_empty());
         assert_eq!(
             request["messages"][0]["content"][0]["input"]["thinking"],
@@ -1157,7 +774,7 @@ mod tests {
             {"role":"user","content":[{"type":"tool_result","tool_use_id":"missing","content":"ok"}]}
         ]});
         assert_eq!(
-            ledger.transform(None, &mut request, ReasoningPortability::Off),
+            ledger.transform(None, &mut request),
             Err("history_tool_pairing_invalid")
         );
     }
@@ -1179,11 +796,7 @@ mod tests {
 
         let block = json!({"type":"reasoning","summary":["observed"]});
         let mut replay = json!({"messages":[{"content":[block]}]});
-        assert!(
-            !ledger
-                .transform(Some(&scope), &mut replay, ReasoningPortability::Off)
-                .unwrap()
-        );
+        assert!(!ledger.transform(Some(&scope), &mut replay).unwrap());
     }
 
     #[tokio::test]
@@ -1204,10 +817,6 @@ mod tests {
         assert_eq!(result.as_ref(), frame);
         let block = json!({"type":"reasoning","summary":["x"]});
         let mut replay = json!({"messages":[{"content":[block]}]});
-        assert!(
-            !ledger
-                .transform(Some(&scope), &mut replay, ReasoningPortability::Off)
-                .unwrap()
-        );
+        assert!(!ledger.transform(Some(&scope), &mut replay).unwrap());
     }
 }

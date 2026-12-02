@@ -53,7 +53,6 @@ impl Environment {
 pub(crate) struct Paths {
     pub(crate) config: PathBuf,
     pub(crate) state: PathBuf,
-    pub(crate) cache: PathBuf,
     pub(crate) claude_root: PathBuf,
     pub(crate) shared_root: PathBuf,
     pub(crate) home: PathBuf,
@@ -96,7 +95,6 @@ impl Paths {
         Ok(Self {
             config: override_path("CCPORT_CONFIG_FILE", app.join("config.toml")),
             state: xdg("XDG_STATE_HOME", ".local/state").join("cc-port"),
-            cache: xdg("XDG_CACHE_HOME", ".cache").join("cc-port"),
             claude_root: override_path("CCPORT_CONFIG_DIR", app.join("claude")),
             shared_root: override_path("CCPORT_SHARE_BASE", home.join(".claude")),
             home,

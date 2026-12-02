@@ -1,34 +1,28 @@
-use axum::{
-    Json, Router,
-    body::Bytes,
-    routing::{get, post},
-};
-use http::{HeaderMap, StatusCode};
+use axum::{Json, Router, body::Bytes, routing::post};
+use http::StatusCode;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use super::tests::MemoryStore;
+use super::tests::seed_openai;
 use super::*;
 use crate::{
-    CodexTransport, ImagePruning, IngressKey, OwnedBackend, ReasoningPortability, SecretString,
-    StatePaths,
+    ImagePruning, IngressKey, OwnedBackend, ReasoningPortability, SecretString, StatePaths,
 };
 
 fn runtime(temp: &tempfile::TempDir, mode: RoutingMode) -> (ProxyRuntime, ProfileRoutingPolicy) {
     let mut config = RuntimeConfig::new(StatePaths {
         state_dir: temp.path().join("state"),
         diagnostics_dir: temp.path().join("errors"),
-        codex_models_cache: None,
     });
     let allowed: BTreeSet<_> = match mode {
-        RoutingMode::Mixed => [ProviderId::Claude, ProviderId::Codex, ProviderId::Glm].into(),
+        RoutingMode::Mixed => [ProviderId::Claude, ProviderId::OpenAi, ProviderId::Glm].into(),
         RoutingMode::Single(provider) => [provider].into(),
     };
     for &provider in &allowed {
         let profile = CredentialProfileId::new(format!("fixture-{provider}")).unwrap();
         let source = match provider {
             ProviderId::Claude => CredentialSource::ClaudeClient,
-            ProviderId::Codex => CredentialSource::Owned {
+            ProviderId::OpenAi => CredentialSource::Owned {
                 backend: OwnedBackend::File,
             },
             ProviderId::Glm => CredentialSource::EphemeralGlm {
@@ -57,24 +51,8 @@ fn runtime(temp: &tempfile::TempDir, mode: RoutingMode) -> (ProxyRuntime, Profil
             ReasoningPortability::Off
         },
         images: ImagePruning::Off,
-        openai_surface: mode == RoutingMode::Single(ProviderId::Codex),
     };
-    let state = config.paths.state_dir.clone();
-    let runtime = ProxyRuntime::new(config)
-        .unwrap()
-        .with_codex_features(CodexFeatures {
-            transport: CodexTransport::Http,
-            ..CodexFeatures::default()
-        });
-    if let Some(profile) = policy.bindings.get(&ProviderId::Codex) {
-        runtime.stores.lock().unwrap().insert(
-            profile.clone(),
-            Arc::new(
-                CredentialCache::new(Arc::new(MemoryStore::valid()), profile.clone())
-                    .with_process_lock(state.join("credentials"), "codex"),
-            ),
-        );
-    }
+    let runtime = ProxyRuntime::new(config).unwrap();
     (runtime, policy)
 }
 
@@ -137,168 +115,6 @@ fn response_events() -> Vec<Value> {
 
 fn message(model: &str, messages: Value) -> Value {
     json!({"model":model,"max_tokens":128,"messages":messages})
-}
-
-#[tokio::test]
-async fn remote_effort_applies_to_all_codex_surfaces_and_logout_revokes_live_view() {
-    let temp = tempfile::tempdir().unwrap();
-    let (runtime, policy) = runtime(&temp, RoutingMode::Single(ProviderId::Codex));
-    let profile = policy.bindings[&ProviderId::Codex].clone();
-    let (sent, mut seen) = mpsc::unbounded_channel::<Value>();
-    let catalog = Json(json!({"models":[
-        {"slug":"gpt-test-remote","visibility":"list","priority":1,"default_reasoning_level":"ultra","supported_reasoning_levels":[{"effort":"ultra"},{"effort":"future_effort"}],"context_window":100000},
-        {"slug":"gpt-test-no-effort","visibility":"list","priority":2,"supported_reasoning_levels":[]},
-        {"slug":"gpt-test-hidden","visibility":"hide","priority":3}
-    ]}));
-    let app = Router::new()
-        .route(
-            "/models",
-            get(move |uri: http::Uri, headers: HeaderMap| {
-                let catalog = catalog.clone();
-                async move {
-                    assert!(
-                        uri.query()
-                            .is_some_and(|query| query.contains("client_version=0.173.0"))
-                    );
-                    assert!(headers.contains_key(http::header::AUTHORIZATION));
-                    catalog
-                }
-            }),
-        )
-        .route(
-            "/responses",
-            post(move |bytes: Bytes| {
-                let sent = sent.clone();
-                async move {
-                    sent.send(serde_json::from_slice(&bytes).unwrap()).unwrap();
-                    (
-                        [(http::header::CONTENT_TYPE, "text/event-stream")],
-                        sse(&response_events()),
-                    )
-                }
-            }),
-        );
-    let (base, task) = mock(app).await;
-    let remote = CodexRemoteCatalog::test_endpoint(
-        runtime
-            .codex_auth(runtime.binding(&profile).unwrap())
-            .unwrap(),
-        runtime.config.codex.protocol_version.clone(),
-        format!("{base}/models"),
-    )
-    .unwrap();
-    runtime
-        .remote_catalogs
-        .lock()
-        .unwrap()
-        .insert(profile.clone(), Arc::new(remote));
-    let options = ResolveOptions {
-        routing: policy.clone(),
-    };
-    assert!(
-        runtime
-            .catalog(&options)
-            .await
-            .unwrap()
-            .resolve("codex:gpt-test-remote")
-            .is_err()
-    );
-    let key = IngressKey::generate().unwrap();
-    let mut proxy = runtime
-        .start_codex(
-            ProxyConfig::new(policy.clone(), key.clone()),
-            format!("{base}/responses"),
-        )
-        .await
-        .unwrap();
-    let updated = runtime.refresh_catalog(&options).await.unwrap();
-    assert!(Arc::ptr_eq(&updated, &proxy.catalog()));
-    let model = "codex:gpt-test-remote";
-    assert_eq!(
-        updated
-            .resolve("@codex/default")
-            .unwrap()
-            .public_id
-            .as_str(),
-        model
-    );
-    let list: Value = http()
-        .get(format!("http://{}/v1/models?limit=1000", proxy.addr()))
-        .header(crate::INGRESS_HEADER, key.expose_secret())
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let row = list["data"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["id"] == model)
-        .unwrap();
-    assert_eq!(row["default_reasoning_effort"], "ultra");
-    assert_eq!(
-        row["supported_reasoning_levels"][1]["effort"],
-        "future_effort"
-    );
-    assert!(updated.resolve("codex:gpt-test-hidden").is_err());
-    for (path, body, expected) in [
-        (
-            "/v1/messages",
-            message(model, json!([{"role":"user","content":"test"}])),
-            "ultra",
-        ),
-        (
-            "/v1/chat/completions",
-            json!({"model":model,"messages":[{"role":"user","content":"test"}],"reasoning_effort":"future_effort"}),
-            "future_effort",
-        ),
-        (
-            "/v1/responses",
-            json!({"model":model,"input":"test","reasoning":{"effort":"future_effort"}}),
-            "future_effort",
-        ),
-    ] {
-        let result = send(&proxy, &key, path, &body).await;
-        assert!(result.status().is_success(), "{path}: {}", result.status());
-        let _ = result.bytes().await.unwrap();
-        assert_eq!(seen.recv().await.unwrap()["reasoning"]["effort"], expected);
-    }
-    let bad = json!({"model":model,"input":"test","reasoning":{"effort":"unknown"}});
-    assert_eq!(
-        send(&proxy, &key, "/v1/responses", &bad).await.status(),
-        400
-    );
-    let bad =
-        json!({"model":"codex:gpt-test-no-effort","input":"test","reasoning":{"effort":"high"}});
-    assert_eq!(
-        send(&proxy, &key, "/v1/responses", &bad).await.status(),
-        400
-    );
-    assert!(seen.try_recv().is_err());
-    let mut probe = ProbeRequest {
-        routing: policy,
-        provider: ProviderId::Codex,
-        model: Some(PublicModelId::new(model).unwrap()),
-        explicitly_authorized: false,
-        timeout: Duration::from_secs(2),
-    };
-    assert!(runtime.probe(probe.clone()).await.is_err());
-    probe.explicitly_authorized = true;
-    assert_eq!(
-        runtime.probe(probe.clone()).await.unwrap().outcome,
-        ProbeOutcome::Available
-    );
-    runtime.auth_logout(&profile).await.unwrap();
-    assert!(proxy.catalog().resolve(model).is_err());
-    probe.model = None;
-    assert_eq!(
-        runtime.probe(probe).await.unwrap().outcome,
-        ProbeOutcome::AuthenticationRequired
-    );
-    proxy.shutdown(Duration::from_secs(1)).await.unwrap();
-    task.abort();
 }
 
 #[tokio::test]
@@ -369,66 +185,6 @@ async fn shared_breaker_counts_transient_upstream_failures_but_not_request_error
     assert_eq!(received.load(Ordering::SeqCst), 6);
     first.shutdown(Duration::from_secs(1)).await.unwrap();
     second.shutdown(Duration::from_secs(1)).await.unwrap();
-    task.abort();
-}
-
-#[tokio::test]
-async fn codex_context_error_and_empty_output_limit_have_distinct_wire_semantics() {
-    let temp = tempfile::tempdir().unwrap();
-    let (runtime, policy) = runtime(&temp, RoutingMode::Single(ProviderId::Codex));
-    let app = Router::new().route("/responses", post(|body: Bytes| async move {
-        let input: Value = serde_json::from_slice(&body).unwrap();
-        let error = input.to_string().contains("fixture trigger context");
-        let terminal = if error {
-            json!({"type":"response.failed","response":{"status":"failed","error":{"code":"context_length_exceeded","message":"input exceeds context window"}}})
-        } else {
-            json!({"type":"response.incomplete","response":{"id":"fixture-incomplete","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":2,"output_tokens":0}}})
-        };
-        ([(http::header::CONTENT_TYPE,"text/event-stream")],sse(&[terminal]))
-    }));
-    let (base, task) = mock(app).await;
-    let key = IngressKey::generate().unwrap();
-    let mut proxy = runtime
-        .start_codex(
-            ProxyConfig::new(policy, key.clone()),
-            format!("{base}/responses"),
-        )
-        .await
-        .unwrap();
-    let model = "codex:gpt-6.2-sol";
-    let body = message(
-        model,
-        json!([{"role":"user","content":"fixture trigger context"}]),
-    );
-    let failure = send(&proxy, &key, "/v1/messages", &body).await;
-    assert_eq!(failure.status(), 400);
-    assert!(failure.headers().contains_key("x-ccport-context-recovery"));
-    let failure: Value = failure.json().await.unwrap();
-    assert_eq!(failure["error"]["type"], "invalid_request_error");
-    assert!(
-        failure["error"]["message"]
-            .as_str()
-            .unwrap()
-            .starts_with("prompt is too long")
-    );
-    let mut body = message(
-        model,
-        json!([{"role":"user","content":"fixture output cap"}]),
-    );
-    let limited = send(&proxy, &key, "/v1/messages", &body).await;
-    assert_eq!(limited.status(), 200);
-    assert_eq!(
-        limited.json::<Value>().await.unwrap()["stop_reason"],
-        "max_tokens"
-    );
-    body["stream"] = json!(true);
-    let stream = send(&proxy, &key, "/v1/messages", &body).await;
-    assert_eq!(stream.status(), 200);
-    let received = stream.text().await.unwrap();
-    assert!(received.contains("\"stop_reason\":\"max_tokens\""));
-    assert!(received.contains("event: message_stop"));
-    assert!(!received.contains("event: error"));
-    proxy.shutdown(Duration::from_secs(1)).await.unwrap();
     task.abort();
 }
 
@@ -545,9 +301,10 @@ async fn single_glm_rejects_foreign_state_before_sending_a_request() {
 async fn mixed_anthropic_envelope_is_preserved_only_for_claude() {
     let temp = tempfile::tempdir().unwrap();
     let (runtime, policy) = runtime(&temp, RoutingMode::Mixed);
+    seed_openai(&runtime, &policy, true).await;
     let (sent, mut seen) = mpsc::unbounded_channel();
     let claude = sent.clone();
-    let codex = sent.clone();
+    let openai = sent.clone();
     let messages_reply = || {
         Json(json!({
             "type":"message", "role":"assistant",
@@ -557,15 +314,19 @@ async fn mixed_anthropic_envelope_is_preserved_only_for_claude() {
     let app = Router::new()
         .route(
             "/v1/messages",
-            post(move |body: Bytes| {
+            post(move |uri: http::Uri, body: Bytes| {
+                assert_eq!(uri.query(), Some("beta=true"));
                 claude.send((ProviderId::Claude, body)).unwrap();
-                std::future::ready(messages_reply())
+                std::future::ready((
+                    [("anthropic-ratelimit-unified-status", "allowed")],
+                    messages_reply(),
+                ))
             }),
         )
         .route(
             "/responses",
             post(move |body: Bytes| {
-                codex.send((ProviderId::Codex, body)).unwrap();
+                openai.send((ProviderId::OpenAi, body)).unwrap();
                 std::future::ready((
                     [(http::header::CONTENT_TYPE, "text/event-stream")],
                     sse(&response_events()),
@@ -582,13 +343,16 @@ async fn mixed_anthropic_envelope_is_preserved_only_for_claude() {
     let (base, task) = mock(app).await;
     let endpoints = [
         (ProviderId::Claude, base.clone()),
-        (ProviderId::Codex, format!("{base}/responses")),
+        (ProviderId::OpenAi, format!("{base}/responses")),
         (ProviderId::Glm, format!("{base}/api/anthropic")),
     ]
     .into();
     let key = IngressKey::generate().unwrap();
     let mut proxy = runtime
-        .start_with_endpoints(ProxyConfig::new(policy, key.clone()), endpoints, false)
+        .start_with_endpoints(
+            ProxyConfig::for_managed_launch(policy, key.clone()),
+            endpoints,
+        )
         .await
         .unwrap();
 
@@ -602,7 +366,7 @@ async fn mixed_anthropic_envelope_is_preserved_only_for_claude() {
        "mcp_toolsets": [{"type":"mcp_toolset","mcp_server_name":"fixture"}]
     }"#;
     let response = http()
-        .post(format!("http://{}/v1/messages", proxy.addr()))
+        .post(format!("http://{}/v1/messages?beta=true", proxy.addr()))
         .header(crate::INGRESS_HEADER, key.expose_secret())
         .header(
             crate::request_identity::CLAUDE_SESSION_HEADER,
@@ -616,6 +380,10 @@ async fn mixed_anthropic_envelope_is_preserved_only_for_claude() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert!(!response.headers().contains_key("x-ccport-history-adapted"));
+    assert_eq!(
+        response.headers()["anthropic-ratelimit-unified-status"],
+        "allowed"
+    );
     response.bytes().await.unwrap();
     let (provider, original) = seen.try_recv().unwrap();
     assert_eq!(provider, ProviderId::Claude);
@@ -625,7 +393,7 @@ async fn mixed_anthropic_envelope_is_preserved_only_for_claude() {
     native.as_object_mut().unwrap().remove("mcp_servers");
     native.as_object_mut().unwrap().remove("mcp_toolsets");
     for (provider, model) in [
-        (ProviderId::Codex, "codex:gpt-6.2-sol"),
+        (ProviderId::OpenAi, "openai:gpt-fixture-z"),
         (ProviderId::Glm, "glm:glm-5.4"),
     ] {
         native["model"] = json!(model);
@@ -640,7 +408,7 @@ async fn mixed_anthropic_envelope_is_preserved_only_for_claude() {
         assert!(wire.get("metadata").is_none(), "{model}");
     }
 
-    for model in ["claude-opus-5-5", "codex:gpt-6.2-sol", "glm:glm-5.4"] {
+    for model in ["claude-opus-5-5", "openai:gpt-fixture-z", "glm:glm-5.4"] {
         native["model"] = json!(model);
         let mut forbidden = vec![
             "encrypted_content",
@@ -688,9 +456,10 @@ async fn mixed_anthropic_envelope_is_preserved_only_for_claude() {
 }
 
 #[tokio::test]
-async fn mixed_routes_preserve_only_proven_native_or_portable_summaries() {
+async fn mixed_routes_preserve_only_proven_native_history() {
     let temp = tempfile::tempdir().unwrap();
     let (runtime, policy) = runtime(&temp, RoutingMode::Mixed);
+    seed_openai(&runtime, &policy, true).await;
     let native_thinking = json!({"type":"thinking","thinking":"fixture Claude native","signature":"fixture-Claude-signature"});
     let empty = json!({"type":"text","text":"fixture reply"});
     let (claude_tx, mut claude_rx) = mpsc::unbounded_channel::<Value>();
@@ -700,11 +469,11 @@ async fn mixed_routes_preserve_only_proven_native_or_portable_summaries() {
         claude_tx.send(serde_json::from_slice(&body).unwrap()).unwrap();
         std::future::ready(Json(json!({"type":"message","role":"assistant","content":[native,ordinary],"stop_reason":"end_turn"})))
     }))).await;
-    let (codex_tx, mut codex_rx) = mpsc::unbounded_channel::<Value>();
-    let (codex_base, codex_task) = mock(Router::new().route(
+    let (openai_tx, mut openai_rx) = mpsc::unbounded_channel::<Value>();
+    let (openai_base, openai_task) = mock(Router::new().route(
         "/responses",
         post(move |body: Bytes| {
-            codex_tx
+            openai_tx
                 .send(serde_json::from_slice(&body).unwrap())
                 .unwrap();
             std::future::ready((
@@ -722,12 +491,15 @@ async fn mixed_routes_preserve_only_proven_native_or_portable_summaries() {
     let key = IngressKey::generate().unwrap();
     let endpoints = [
         (ProviderId::Claude, claude_base),
-        (ProviderId::Codex, format!("{codex_base}/responses")),
+        (ProviderId::OpenAi, format!("{openai_base}/responses")),
         (ProviderId::Glm, format!("{glm_base}/api/anthropic")),
     ]
     .into();
     let mut proxy = runtime
-        .start_with_endpoints(ProxyConfig::new(policy, key.clone()), endpoints, false)
+        .start_with_endpoints(
+            ProxyConfig::for_managed_launch(policy, key.clone()),
+            endpoints,
+        )
         .await
         .unwrap();
     let claude = "claude-opus-5-5";
@@ -747,33 +519,25 @@ async fn mixed_routes_preserve_only_proven_native_or_portable_summaries() {
         &proxy,
         &key,
         "/v1/messages",
-        &message("codex:gpt-6.2-sol", history),
+        &message("openai:gpt-fixture-z", history),
     )
     .await;
     assert!(second.status().is_success());
-    let codex_reply: Value = second.json().await.unwrap();
-    let upstream_codex = codex_rx.recv().await.unwrap().to_string();
+    let openai_reply: Value = second.json().await.unwrap();
+    let upstream_openai = openai_rx.recv().await.unwrap().to_string();
     for marker in [
         "fixture Claude native",
         "fixture-redacted",
         "fixture-opaque",
     ] {
-        assert!(!upstream_codex.contains(marker));
+        assert!(!upstream_openai.contains(marker));
     }
-    let codex_thinking = codex_reply["content"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|block| block["type"] == "thinking")
-        .unwrap()
-        .clone();
-    assert_eq!(codex_thinking["thinking"], "fixture verified summary");
     assert!(
-        codex_thinking["signature"]
-            .as_str()
-            .is_some_and(|sig| sig.starts_with("ccp:codex:v1:"))
+        !openai_reply
+            .to_string()
+            .contains("fixture verified summary")
     );
-    let history = json!([user,{"role":"assistant","content":[codex_thinking,empty,{"type":"thinking","thinking":"fixture forged","signature":"ccp:codex:v1:forged"}]},{"role":"user","content":"switch"}]);
+    let history = json!([user,{"role":"assistant","content":[empty,{"type":"thinking","thinking":"fixture forged","signature":"ccp:foreign"}]},{"role":"user","content":"switch"}]);
     let third = send(
         &proxy,
         &key,
@@ -784,16 +548,8 @@ async fn mixed_routes_preserve_only_proven_native_or_portable_summaries() {
     assert!(third.status().is_success());
     let _ = third.bytes().await.unwrap();
     let upstream = glm_rx.recv().await.unwrap();
-    assert!(
-        upstream["messages"][1]["content"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|block| block["text"]
-                == "<previous_reasoning>\nfixture verified summary\n</previous_reasoning>")
-    );
     let upstream = upstream.to_string();
-    for marker in ["ccp:codex:v1:", "fixture forged", "fixture-encrypted"] {
+    for marker in ["ccp:foreign", "fixture forged", "fixture-encrypted"] {
         assert!(!upstream.contains(marker));
     }
     let mut restored = history;
@@ -806,7 +562,7 @@ async fn mixed_routes_preserve_only_proven_native_or_portable_summaries() {
     let _ = fourth.bytes().await.unwrap();
     let upstream = claude_rx.recv().await.unwrap().to_string();
     assert!(upstream.contains("fixture-Claude-signature"));
-    assert!(!upstream.contains("ccp:codex:v1:"));
+    assert!(!upstream.contains("ccp:foreign"));
 
     let oversized = message(
         "glm:glm-5-turbo",
@@ -817,7 +573,7 @@ async fn mixed_routes_preserve_only_proven_native_or_portable_summaries() {
     assert!(failure.text().await.unwrap().contains("prompt is too long"));
     assert!(glm_rx.try_recv().is_err());
     proxy.shutdown(Duration::from_secs(2)).await.unwrap();
-    for task in [claude_task, codex_task, glm_task] {
+    for task in [claude_task, openai_task, glm_task] {
         task.abort();
     }
 }

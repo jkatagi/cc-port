@@ -40,7 +40,7 @@ pub(crate) enum Source {
     Keychain,
     File,
     Env,
-    CodexCli,
+    Siwc,
     Opencode,
     ClaudeCli,
 }
@@ -48,11 +48,9 @@ pub(crate) enum Source {
 impl Source {
     pub(crate) fn compatible(self, provider: ProviderId) -> bool {
         match self {
-            Self::Auto | Self::Keychain | Self::File => {
-                matches!(provider, ProviderId::Codex | ProviderId::Glm)
-            }
+            Self::Auto | Self::Keychain | Self::File => provider == ProviderId::Glm,
             Self::Env | Self::Opencode => provider == ProviderId::Glm,
-            Self::CodexCli => provider == ProviderId::Codex,
+            Self::Siwc => provider == ProviderId::OpenAi,
             Self::ClaudeCli => provider == ProviderId::Claude,
         }
     }
@@ -71,8 +69,7 @@ impl Credential {
     pub(crate) fn validate(&self) -> Result<()> {
         let provider = parse_provider(&self.provider)?;
         if !self.source.compatible(provider)
-            || (self.auth_file.is_some()
-                && !matches!(self.source, Source::CodexCli | Source::Opencode))
+            || (self.auth_file.is_some() && !matches!(self.source, Source::Opencode))
             || self
                 .auth_file
                 .as_ref()
@@ -140,8 +137,8 @@ impl Credential {
                     key: key.map(|key| SecretString::from(key.to_owned())),
                 }
             }
-            Source::CodexCli => CredentialSource::CodexCliReadOnly {
-                auth_file: auth_file(paths.home.join(".codex/auth.json")),
+            Source::Siwc => CredentialSource::Owned {
+                backend: OwnedBackend::File,
             },
             Source::Opencode => {
                 let data = env
@@ -228,34 +225,18 @@ pub(crate) struct Profile {
     aliases: BTreeMap<String, String>,
     claude_models: Option<Vec<String>>,
     slots: Slots,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    bash_import: Option<BashLaunch>,
     #[serde(default)]
     allow_cross_provider: bool,
     #[serde(default)]
     carry_portable_summary: bool,
 }
 
-#[derive(Deserialize, Serialize, Default)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct BashLaunch {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) small_model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) subagent_model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) effort: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) max_context_tokens: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) compact_window: Option<u32>,
-}
-
 fn parse_provider(value: &str) -> Result<ProviderId> {
     value.parse().map_err(|_| {
-        CliError::invalid("invalid_provider", "Provider must be codex, glm, or claude")
+        CliError::invalid(
+            "invalid_provider",
+            "Provider must be openai, glm, or claude",
+        )
     })
 }
 
@@ -266,56 +247,6 @@ impl Profile {
 
     pub(crate) fn slots(&self) -> &Slots {
         &self.slots
-    }
-
-    pub(crate) fn set_bash_import(&mut self, launch: BashLaunch, env: &Environment) -> Result<()> {
-        // Save named slots in the regular slots table so they remain editable after migration.
-        self.slots.apply_named_env(env)?;
-        validate_slots(&self.slots)?;
-        if launch.model.is_none()
-            && launch.small_model.is_none()
-            && launch.subagent_model.is_none()
-            && launch.effort.is_none()
-            && launch.max_context_tokens.is_none()
-            && launch.compact_window.is_none()
-        {
-            return Ok(());
-        }
-        let slots = Slots {
-            main: launch
-                .model
-                .clone()
-                .unwrap_or_else(|| self.slots.main.clone()),
-            small: launch
-                .small_model
-                .clone()
-                .unwrap_or_else(|| self.slots.small.clone()),
-            subagent: launch
-                .subagent_model
-                .clone()
-                .unwrap_or_else(|| self.slots.subagent.clone()),
-            ..self.slots.clone()
-        };
-        validate_slots(&slots)?;
-        if launch
-            .effort
-            .as_deref()
-            .is_some_and(|value| value != "none" && ccport_proxy::EffortId::new(value).is_err())
-        {
-            return Err(CliError::invalid("invalid_effort", "Invalid effort value"));
-        }
-        if launch.max_context_tokens == Some(0) || launch.compact_window == Some(0) {
-            return Err(CliError::invalid(
-                "invalid_context_limit",
-                "Context and compaction limits must be positive integers",
-            ));
-        }
-        self.bash_import = Some(launch);
-        Ok(())
-    }
-
-    pub(crate) fn bash_import(&self) -> Option<&BashLaunch> {
-        self.bash_import.as_ref()
     }
 
     pub(crate) fn validate(&self, credentials: &BTreeMap<String, Credential>) -> Result<()> {
@@ -368,37 +299,7 @@ impl Profile {
             }
             self.claude_model_ids()?;
         }
-        validate_slots(&self.slots)?;
-        if let Some(imported) = &self.bash_import {
-            let slots = Slots {
-                main: imported
-                    .model
-                    .clone()
-                    .unwrap_or_else(|| self.slots.main.clone()),
-                small: imported
-                    .small_model
-                    .clone()
-                    .unwrap_or_else(|| self.slots.small.clone()),
-                subagent: imported
-                    .subagent_model
-                    .clone()
-                    .unwrap_or_else(|| self.slots.subagent.clone()),
-                ..self.slots.clone()
-            };
-            validate_slots(&slots)?;
-            if imported
-                .effort
-                .as_deref()
-                .is_some_and(|value| value != "none" && ccport_proxy::EffortId::new(value).is_err())
-                || imported.max_context_tokens == Some(0)
-                || imported.compact_window == Some(0)
-            {
-                return Err(CliError::invalid(
-                    "invalid_bash_import",
-                    "Invalid migrated launch settings in profiles",
-                ));
-            }
-        }
+        validate_slots(&self.slots, self.providers.iter().any(|id| id == "openai"))?;
         Ok(())
     }
 
@@ -457,10 +358,7 @@ impl Profile {
             ));
         }
         let detail = match source {
-            Source::Auto | Source::Keychain | Source::File => return Ok(()),
-            Source::CodexCli => {
-                "codex-cli credentials are read-only. Manage authentication with the official CLI"
-            }
+            Source::Auto | Source::Keychain | Source::File | Source::Siwc => return Ok(()),
             Source::Opencode => {
                 "OpenCode credentials are read-only. Manage authentication in OpenCode"
             }
@@ -504,7 +402,6 @@ impl Profile {
                 ReasoningPortability::Off
             },
             images: ImagePruning::Off,
-            openai_surface: false,
         })
     }
 }
@@ -533,9 +430,12 @@ pub(crate) fn validate_name(name: &str) -> Result<()> {
     }
 }
 
-fn validate_slots(slots: &Slots) -> Result<()> {
+fn validate_slots(slots: &Slots, supports_openai: bool) -> Result<()> {
     let valid = |s: &str| {
         !s.is_empty()
+            && (s != "auto" || supports_openai)
+            && !s.starts_with("codex:")
+            && !s.starts_with("@codex/")
             && s.len() <= 128
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"@/:._-[]".contains(&b))
@@ -561,52 +461,6 @@ fn validate_slots(slots: &Slots) -> Result<()> {
         }
     }
     Ok(())
-}
-
-pub(crate) fn initialize_from_bash(path: &Path, env: &Environment, cwd: &Path) -> Result<()> {
-    let launch = BashLaunch {
-        model: env.text("CCPORT_MODEL")?.map(str::to_owned),
-        small_model: env.text("CCPORT_SMALL_MODEL")?.map(str::to_owned),
-        subagent_model: env.text("CCPORT_SUBAGENT_MODEL")?.map(str::to_owned),
-        effort: env.text("CCPORT_EFFORT")?.map(str::to_owned),
-        compact_window: parse_imported_limit(env, "CCPORT_COMPACT_WINDOW")?,
-        max_context_tokens: parse_imported_limit(env, "CCPORT_MAX_CONTEXT_TOKENS")?,
-    };
-    let claude_root = env
-        .text("CCPORT_CONFIG_DIR")?
-        .map(|value| {
-            if value.is_empty() {
-                return Err(CliError::invalid(
-                    "invalid_config_dir",
-                    "CCPORT_CONFIG_DIR must not be empty",
-                ));
-            }
-            let candidate = PathBuf::from(value);
-            Ok(if candidate.is_absolute() {
-                candidate
-            } else {
-                cwd.join(candidate)
-            })
-        })
-        .transpose()?;
-    config::initialize_from_bash(path, launch, claude_root, env)
-}
-
-fn parse_imported_limit(env: &Environment, key: &str) -> Result<Option<u32>> {
-    env.text(key)?
-        .map(|value| {
-            value
-                .parse::<u32>()
-                .ok()
-                .filter(|number| *number > 0)
-                .ok_or_else(|| {
-                    CliError::invalid(
-                        "invalid_context_limit",
-                        "Context and compaction limits must be positive integers",
-                    )
-                })
-        })
-        .transpose()
 }
 
 pub(crate) fn select<'a>(
@@ -677,31 +531,27 @@ pub(crate) fn launch_options(
             "Mixed launches require isolated mode",
         ));
     }
-    let imported = profile.bash_import();
     let mut slots = Slots {
         main: match &args.model {
             Some(value) => value.clone(),
             None => env
                 .text("CCPORT_MODEL")?
                 .map(str::to_owned)
-                .or_else(|| imported.and_then(|values| values.model.clone()))
                 .unwrap_or_else(|| profile.slots.main.clone()),
         },
         small: env
             .text("CCPORT_SMALL_MODEL")?
             .map(str::to_owned)
-            .or_else(|| imported.and_then(|values| values.small_model.clone()))
             .unwrap_or_else(|| profile.slots.small.clone()),
         subagent: env
             .text("CCPORT_SUBAGENT_MODEL")?
             .map(str::to_owned)
-            .or_else(|| imported.and_then(|values| values.subagent_model.clone()))
             .unwrap_or_else(|| profile.slots.subagent.clone()),
         ..profile.slots.clone()
     };
     slots.apply_named_env(env)?;
-    validate_slots(&slots)?;
-    let positive = |name, fallback: Option<u32>| -> Result<Option<u32>> {
+    validate_slots(&slots, profile.providers.iter().any(|id| id == "openai"))?;
+    let positive = |name| -> Result<Option<u32>> {
         match env.text(name)? {
             Some(value) => value
                 .parse::<u32>()
@@ -714,15 +564,12 @@ pub(crate) fn launch_options(
                         "Context and compaction limits must be positive integers",
                     )
                 }),
-            None => Ok(fallback),
+            None => Ok(None),
         }
     };
     let effort = match &args.effort {
         Some(value) => Some(value.clone()),
-        None => env
-            .text("CCPORT_EFFORT")?
-            .map(str::to_owned)
-            .or_else(|| imported.and_then(|values| values.effort.clone())),
+        None => env.text("CCPORT_EFFORT")?.map(str::to_owned),
     };
     if effort
         .as_deref()
@@ -746,14 +593,8 @@ pub(crate) fn launch_options(
         config_mode,
         slots,
         effort,
-        context: positive(
-            "CCPORT_MAX_CONTEXT_TOKENS",
-            imported.and_then(|values| values.max_context_tokens),
-        )?,
-        compact: positive(
-            "CCPORT_COMPACT_WINDOW",
-            imported.and_then(|values| values.compact_window),
-        )?,
+        context: positive("CCPORT_MAX_CONTEXT_TOKENS")?,
+        compact: positive("CCPORT_COMPACT_WINDOW")?,
         share_sessions,
     })
 }
@@ -768,13 +609,12 @@ pub(crate) fn runtime_config(
     let mut runtime = RuntimeConfig::new(StatePaths {
         state_dir: paths.state.clone(),
         diagnostics_dir: paths.state.join("diagnostics"),
-        codex_models_cache: Some(paths.cache.join("models_cache.json")),
     });
-    if let Some(raw) = env.text("CCP_CODEX_MAX_CONCURRENT")? {
-        runtime.codex.max_concurrent = raw.parse::<usize>().map_err(|_| {
+    if let Some(raw) = env.text("CCPORT_OPENAI_MAX_CONCURRENT")? {
+        runtime.openai.max_concurrent = raw.parse::<usize>().map_err(|_| {
             CliError::invalid(
-                "invalid_codex_concurrency",
-                "CCP_CODEX_MAX_CONCURRENT must be a nonnegative integer",
+                "invalid_openai_concurrency",
+                "CCPORT_OPENAI_MAX_CONCURRENT must be a nonnegative integer",
             )
         })?;
     }
@@ -817,7 +657,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let env = Environment::fixture(&[("HOME", temp.path().as_os_str())]);
         let paths = Paths::resolve(&env, temp.path().to_owned()).unwrap();
-        for provider in [ProviderId::Codex, ProviderId::Glm] {
+        {
+            let provider = ProviderId::Glm;
             for (source, expected) in [
                 (Source::Auto, OwnedBackend::File),
                 (Source::File, OwnedBackend::File),

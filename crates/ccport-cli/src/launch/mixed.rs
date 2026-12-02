@@ -20,12 +20,28 @@ pub(crate) fn confirm_for_launch(
     Ok(())
 }
 
-fn confirm(
-    state: &Path,
-    policy: &ProfileRoutingPolicy,
-    mut input: impl BufRead,
-    mut explanation: impl Write,
-) -> Result<()> {
+pub(crate) fn require_saved_consent(state: &Path, policy: &ProfileRoutingPolicy) -> Result<()> {
+    let dir = consent_dir(state)?;
+    let path = dir.join(format!("{}.json", policy.name));
+    if confirmed(&dir, &path, &consent_marker(policy))? {
+        return Ok(());
+    }
+    Err(CliError::invalid(
+        "mixed_consent_required",
+        "Mixed delegation requires prior confirmation in an interactive ccport launch",
+    ))
+}
+
+fn consent_dir(state: &Path) -> Result<std::path::PathBuf> {
+    match fs::symlink_metadata(state) {
+        Ok(metadata) if metadata.is_dir() && private(&metadata) => (),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        _ => return Err(failed()),
+    }
+    Ok(state.join("mixed-consent"))
+}
+
+fn consent_marker(policy: &ProfileRoutingPolicy) -> Value {
     let provider_names: Vec<_> = policy
         .allowed
         .iter()
@@ -36,18 +52,27 @@ fn confirm(
         .iter()
         .map(|(provider, id)| (provider.as_str(), id.as_str()))
         .collect();
-    let marker = json!({"version":1,"providers":provider_names,"bindings":bindings,
-        "portable_summary":policy.reasoning == ReasoningPortability::VerifiedProviderSummary});
-    let dir = state.join("mixed-consent");
-    if let Ok(metadata) = fs::symlink_metadata(state)
-        && (!metadata.is_dir() || !private(&metadata))
-    {
-        return Err(failed());
-    }
+    json!({"version":1,"providers":provider_names,"bindings":bindings,
+        "portable_summary":policy.reasoning == ReasoningPortability::VerifiedProviderSummary})
+}
+
+fn confirm(
+    state: &Path,
+    policy: &ProfileRoutingPolicy,
+    mut input: impl BufRead,
+    mut explanation: impl Write,
+) -> Result<()> {
+    let marker = consent_marker(policy);
+    let dir = consent_dir(state)?;
     let path = dir.join(format!("{}.json", policy.name));
     if confirmed(&dir, &path, &marker)? {
         return Ok(());
     }
+    let provider_names: Vec<_> = policy
+        .allowed
+        .iter()
+        .map(|provider| provider.as_str())
+        .collect();
     writeln!(explanation, "Switching models in a mixed profile can send conversation history, prompts, and tool results to {}.", provider_names.join(" / ")).map_err(|_| failed())?;
     writeln!(
         explanation,
@@ -180,11 +205,13 @@ mod tests {
             2
         );
         assert!(!state.exists());
+        assert_eq!(require_saved_consent(&state, &policy).unwrap_err().exit, 2);
         let prompt = String::from_utf8(prompt).unwrap();
-        for provider in ["claude", "codex", "glm"] {
+        for provider in ["claude", "openai", "glm"] {
             assert!(prompt.contains(provider));
         }
         confirm(&state, &policy, b"yes\n".as_slice(), Vec::new()).unwrap();
+        require_saved_consent(&state, &policy).unwrap();
         let mut no_prompt = Vec::new();
         confirm(&state, &policy, b"".as_slice(), &mut no_prompt).unwrap();
         assert!(no_prompt.is_empty());

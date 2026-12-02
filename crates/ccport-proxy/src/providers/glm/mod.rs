@@ -98,7 +98,7 @@ impl GlmAdapter {
             return client_error(StatusCode::BAD_REQUEST, "invalid_model");
         }
         if has_unsupported_server_state(&parsed, crate::ProviderId::Glm) {
-            return failure_response(ProviderFailure::UnsupportedCapability, false);
+            return failure_response(ProviderFailure::UnsupportedCapability);
         }
         let contains_document = |block: &Value| {
             block
@@ -123,13 +123,13 @@ impl GlmAdapter {
             .and_then(Value::as_array)
             .is_some_and(|messages| messages.iter().any(contains_document))
         {
-            return failure_response(ProviderFailure::UnsupportedCapability, false);
+            return failure_response(ProviderFailure::UnsupportedCapability);
         }
         if let Err(code) = prepare_message(&mut parsed, model) {
             return client_error(StatusCode::BAD_REQUEST, code);
         }
         if let Err(failure) = checks.fit_serialized(&mut parsed, MAX_UPSTREAM_BODY) {
-            return failure_response(failure, false);
+            return failure_response(failure);
         }
         if checks.needs_context()
             && let Err(failure) = checks.context(
@@ -137,7 +137,7 @@ impl GlmAdapter {
                 parsed.get("max_tokens").and_then(Value::as_u64),
             )
         {
-            return failure_response(failure, false);
+            return failure_response(failure);
         }
         if path == "/v1/messages/count_tokens" {
             return local_count_tokens(parsed).await;
@@ -760,7 +760,7 @@ mod tests {
             prepare_message(&mut choice, &model("glm-5.2")),
             Err("unsupported_tool_choice")
         );
-        let mut thinking = json!({"messages":[{"role":"assistant", "content":[{"type":"thinking", "thinking":"opaque", "signature":"ccp:codex:v1:fixture"}]}]});
+        let mut thinking = json!({"messages":[{"role":"assistant", "content":[{"type":"thinking", "thinking":"opaque", "signature":"ccp:foreign-fixture"}]}]});
         assert_eq!(
             prepare_message(&mut thinking, &model("glm-5.2")),
             Err("unsupported_provider_state")

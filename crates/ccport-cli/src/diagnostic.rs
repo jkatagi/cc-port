@@ -55,6 +55,13 @@ impl From<ProxyError> for CliError {
             ProxyErrorKind::NotImplemented => {
                 Self::failure(code, "This proxy feature is not yet available")
             }
+            ProxyErrorKind::AuthenticationFailed => Self::failure(code, "Authentication failed"),
+            ProxyErrorKind::AuthenticationCancelled => {
+                Self::failure(code, "Authentication was cancelled")
+            }
+            ProxyErrorKind::CredentialStoreFailure => {
+                Self::failure(code, "Could not access the credential store")
+            }
             _ => Self::failure(code, "A local proxy operation failed"),
         }
     }

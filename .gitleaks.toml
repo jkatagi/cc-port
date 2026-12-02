@@ -9,26 +9,3 @@ paths = [
   '''(^|/)target/''',
   '''(^|/)\.agent-work/''',
 ]
-
-[[allowlists]]
-description = "Known upstream JWT test fixtures only"
-condition = "AND"
-paths = [
-  '''(^|/)crates/ccport-proxy/(upstream/v0\.1\.50/)?src/providers/codex/auth/jwt\.rs$''',
-]
-regexTarget = "secret"
-regexes = [
-  '''^eyJhbGciOiJIUzI1NiJ9\.eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJhY2N0XzEyMyJ9\.sig$''',
-  '''^eyJhbGciOiJIUzI1NiJ9\.eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJhY2NfYWNjIn0\.sig$''',
-]
-
-[[allowlists]]
-description = "RFC 6455 sample nonce in upstream tests only"
-condition = "AND"
-paths = [
-  '''(^|/)crates/ccport-proxy/(upstream/v0\.1\.50/)?src/providers/codex/websocket\.rs$''',
-]
-regexTarget = "secret"
-regexes = [
-  '''^dGhlIHNhbXBsZSBub25jZQ==$''',
-]

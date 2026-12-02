@@ -52,11 +52,14 @@ pub(crate) fn restrict_for_delegation(env: &mut BTreeMap<OsString, OsString>) {
     env.insert("PATH".into(), path);
 }
 
+pub(crate) const LOCAL_PROXY_AUTH_PLACEHOLDER: &str = "ccport-local-proxy";
+
 pub(crate) fn gateway(
     parent: &Environment,
     env: &mut BTreeMap<OsString, OsString>,
     addr: SocketAddr,
     ingress: &IngressKey,
+    uses_claude: bool,
 ) -> Result<()> {
     if !matches!(addr.ip(), std::net::IpAddr::V4(ip) if ip == std::net::Ipv4Addr::LOCALHOST) {
         return Err(CliError::failure(
@@ -70,6 +73,14 @@ pub(crate) fn gateway(
         "ANTHROPIC_CUSTOM_HEADERS".into(),
         format!("{INGRESS_HEADER}: {}", ingress.expose_secret()).into(),
     );
+    if !uses_claude {
+        // Non-Claude standalone profiles do not require a Claude.ai login; a non-secret
+        // placeholder satisfies Claude Code's startup check and is never forwarded upstream.
+        env.insert(
+            "ANTHROPIC_AUTH_TOKEN".into(),
+            LOCAL_PROXY_AUTH_PLACEHOLDER.into(),
+        );
+    }
     env.insert(
         "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY".into(),
         "1".into(),

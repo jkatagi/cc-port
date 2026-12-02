@@ -87,11 +87,8 @@ impl Config {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.schema_version != 1 {
-            return Err(CliError::invalid(
-                "unsupported_schema_version",
-                "Only configuration schema_version 1 is supported",
-            ));
+        if self.schema_version != 2 {
+            return Err(migration_required());
         }
         if self
             .claude_root
@@ -128,46 +125,74 @@ pub(crate) struct Loaded {
     pub(crate) from_file: bool,
 }
 
+fn migration_required() -> CliError {
+    CliError::invalid(
+        "config_migration_required",
+        "This configuration uses the legacy schema. Back up the file, reinitialize with `ccport profiles init`, then sign in again; legacy credentials were not accessed or migrated",
+    )
+}
+
+fn preflight_schema(input: &str) -> Result<()> {
+    // Inspect only migration markers before deserializing typed credentials/profiles.
+    // This prevents legacy Codex auth paths from reaching any credential resolution.
+    let value: toml::Value = toml::from_str(input).map_err(|_| {
+        CliError::invalid(
+            "invalid_toml",
+            "Invalid TOML configuration. Check for unknown or duplicate fields",
+        )
+    })?;
+    let schema = value
+        .get("schema_version")
+        .and_then(toml::Value::as_integer);
+    let legacy = value
+        .get("credentials")
+        .and_then(toml::Value::as_table)
+        .is_some_and(|credentials| {
+            credentials.values().any(|credential| {
+                credential.get("provider").and_then(toml::Value::as_str) == Some("codex")
+                    || credential.get("source").and_then(toml::Value::as_str) == Some("codex-cli")
+            })
+        })
+        || value
+            .get("profiles")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|profiles| {
+                profiles.contains_key("codex")
+                    || profiles.values().any(|profile| {
+                        profile
+                            .get("providers")
+                            .and_then(toml::Value::as_array)
+                            .is_some_and(|providers| {
+                                providers
+                                    .iter()
+                                    .any(|provider| provider.as_str() == Some("codex"))
+                            })
+                            || profile
+                                .get("credentials")
+                                .and_then(toml::Value::as_table)
+                                .is_some_and(|bindings| bindings.contains_key("codex"))
+                    })
+            });
+    if legacy || schema == Some(1) {
+        return Err(migration_required());
+    }
+    Ok(())
+}
+
 pub(crate) fn load(path: &Path) -> Result<Loaded> {
     match read(path)? {
-        Some(text) => Ok(Loaded {
-            config: Config::parse(&text)?,
-            from_file: true,
-        }),
+        Some(text) => {
+            preflight_schema(&text)?;
+            Ok(Loaded {
+                config: Config::parse(&text)?,
+                from_file: true,
+            })
+        }
         None => Ok(Loaded {
             config: Config::parse(DEFAULTS)?,
             from_file: false,
         }),
     }
-}
-
-pub(crate) fn initialize_from_bash(
-    path: &Path,
-    launch: crate::profile::BashLaunch,
-    claude_root: Option<PathBuf>,
-    env: &crate::platform::Environment,
-) -> Result<()> {
-    let _lock = lock(path)?;
-    match fs::symlink_metadata(path) {
-        Ok(_) => {
-            return Err(CliError::invalid(
-                "config_exists",
-                "The configuration file already exists and was not changed",
-            ));
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => (),
-        Err(_) => return Err(storage_failure()),
-    }
-    let mut config = Config::parse(DEFAULTS)?;
-    config.claude_root = claude_root;
-    config
-        .profiles
-        .get_mut("codex")
-        .ok_or_else(storage_failure)?
-        .set_bash_import(launch, env)?;
-    config.validate()?;
-    let serialized = toml::to_string_pretty(&config).map_err(|_| storage_failure())?;
-    write_atomic(path, serialized.as_bytes(), true)
 }
 
 pub(crate) fn initialize(path: &Path) -> Result<()> {
@@ -352,83 +377,42 @@ pub(crate) fn file_path(path: &Path, home: &Path, cwd: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::Environment;
-
     #[test]
-    fn bash_import_saves_only_typed_whitelisted_values() {
-        use std::ffi::OsStr;
-
-        let dir = tempfile::tempdir().unwrap();
-        let cwd = dir.path().join("work");
-        let path = dir.path().join("config.toml");
-        let env = Environment::fixture(&[
-            ("CCPORT_MODEL", OsStr::new("codex-model")),
-            ("CCPORT_SMALL_MODEL", OsStr::new("small-model")),
-            ("CCPORT_SUBAGENT_MODEL", OsStr::new("agent-model")),
-            ("CCPORT_EFFORT", OsStr::new("high")),
-            ("CCPORT_COMPACT_WINDOW", OsStr::new("120000")),
-            ("CCPORT_MAX_CONTEXT_TOKENS", OsStr::new("180000")),
-            ("CCPORT_CONFIG_DIR", OsStr::new("legacy-config")),
-            ("ANTHROPIC_API_KEY", OsStr::new("test-secret-never-save")),
-            ("CCPORT_GLM_API_KEY", OsStr::new("also-secret")),
-        ]);
-
-        crate::profile::initialize_from_bash(&path, &env, &cwd).unwrap();
-        let bytes = fs::read_to_string(&path).unwrap();
-        let loaded = load(&path).unwrap();
-        let imported = loaded.config.get("codex").unwrap().bash_import().unwrap();
-        assert_eq!(imported.model.as_deref(), Some("codex-model"));
-        assert_eq!(imported.small_model.as_deref(), Some("small-model"));
-        assert_eq!(imported.subagent_model.as_deref(), Some("agent-model"));
-        assert_eq!(imported.effort.as_deref(), Some("high"));
-        assert_eq!(imported.compact_window, Some(120_000));
-        assert_eq!(imported.max_context_tokens, Some(180_000));
-        assert_eq!(
-            loaded.config.claude_root.as_deref(),
-            Some(cwd.join("legacy-config").as_path())
-        );
-        assert!(!bytes.contains("test-secret-never-save"));
-        assert!(!bytes.contains("also-secret"));
-        assert!(!bytes.contains("ANTHROPIC_API_KEY"));
-        assert!(!bytes.contains("CCPORT_GLM_API_KEY"));
-    }
-
-    #[test]
-    fn bash_import_is_typed_and_does_not_overwrite_existing_config() {
-        use std::ffi::OsStr;
-
+    fn legacy_config_requires_migration_without_rewriting_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        let env = Environment::fixture(&[(
-            "CCPORT_MAX_CONTEXT_TOKENS",
-            OsStr::new("not-a-number-secret"),
-        )]);
-        let err = crate::profile::initialize_from_bash(&path, &env, dir.path()).unwrap_err();
-        assert!(!err.to_string().contains("not-a-number-secret"));
-        assert!(!path.exists());
-
-        initialize(&path).unwrap();
-        let before = fs::read(&path).unwrap();
-        let valid = Environment::fixture(&[("CCPORT_MODEL", OsStr::new("new-model"))]);
-        assert!(crate::profile::initialize_from_bash(&path, &valid, dir.path()).is_err());
-        assert_eq!(fs::read(&path).unwrap(), before);
+        for legacy in [
+            DEFAULTS.replace("schema_version = 2", "schema_version = 1"),
+            DEFAULTS.replace("source = 'siwc'", "source = 'codex-cli'"),
+            DEFAULTS.replace("profiles.openai", "profiles.codex"),
+        ] {
+            fs::write(&path, &legacy).unwrap();
+            let error = load(&path)
+                .err()
+                .expect("legacy configuration must be rejected");
+            assert_eq!(
+                error.document()["error"]["code"],
+                "config_migration_required"
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), legacy);
+        }
     }
 
     #[test]
     fn schema_rejects_unknown_duplicates_reserved_mixed_and_mismatch() {
         for text in [
-            DEFAULTS.replace("schema_version = 1", "schema_version = 2"),
+            DEFAULTS.replace("schema_version = 2", "schema_version = 1"),
             format!("unknown = 1\n{DEFAULTS}"),
-            format!("{DEFAULTS}\n[profiles.codex]\n"),
+            format!("{DEFAULTS}\n[profiles.openai]\n"),
             DEFAULTS.replace("profiles.mixed", "profiles.bad.Name"),
-            DEFAULTS.replace("profiles.codex", "profiles.doctor"),
+            DEFAULTS.replace("profiles.openai", "profiles.doctor"),
             DEFAULTS.replace(
                 "allow_cross_provider = true",
                 "allow_cross_provider = false",
             ),
-            DEFAULTS.replace("default_profile = 'codex'", "default_profile = 'missing'"),
-            DEFAULTS.replace("source = 'auto'", "source = 'claude-cli'"),
-            DEFAULTS.replace("codex = 'codex-personal'", "codex = 'codex'"),
+            DEFAULTS.replace("default_profile = 'openai'", "default_profile = 'missing'"),
+            DEFAULTS.replace("source = 'siwc'", "source = 'claude-cli'"),
+            DEFAULTS.replace("openai = 'openai'", "openai = 'missing'"),
             DEFAULTS.replace("config_mode = 'isolated'", "config_mode = 'ephemeral'"),
         ] {
             assert!(Config::parse(&text).is_err());
@@ -441,7 +425,7 @@ mod tests {
         let path = dir.path().join("config.toml");
         let built_in = load(&path).unwrap();
         assert!(!built_in.from_file);
-        assert_eq!(built_in.config.default_profile, "codex");
+        assert_eq!(built_in.config.default_profile, "openai");
         initialize(&path).unwrap();
         let start = fs::read(&path).unwrap();
         assert_eq!(initialize(&path).unwrap_err().exit, 2);

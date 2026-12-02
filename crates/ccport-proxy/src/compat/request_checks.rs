@@ -35,9 +35,6 @@ impl RequestChecks {
     pub(crate) fn needs_context(&self) -> bool {
         self.window.is_some() || self.max_input.is_some()
     }
-    pub(crate) fn wants_pruning(&self) -> bool {
-        self.prune_images
-    }
 
     pub(crate) fn context(
         &self,
