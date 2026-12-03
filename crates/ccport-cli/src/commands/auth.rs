@@ -1,7 +1,7 @@
 use ccport_proxy::{
     AuthAction, AuthEvent, AuthObserver, CredentialMode, CredentialState, CredentialStatus,
-    ManualCallbackReader, ProfileRoutingPolicy, ProviderId, ProxyError, ProxyErrorKind,
-    ShutdownSignal, SiwcLoginOptions,
+    ManualCallbackReader, ModelVisibility, ProfileRoutingPolicy, ProviderId, ProxyError,
+    ProxyErrorKind, ResolveOptions, ShutdownSignal, SiwcLoginOptions,
 };
 use secrecy::SecretString;
 use serde_json::json;
@@ -741,7 +741,23 @@ pub(crate) async fn login(
         result = &mut operation => {
             let status = result?;
             let (check, _) = state(&status, &crate::platform::SystemClock);
-            let text = format!("{}: Authentication status: {}\n", provider.as_str(), check.message);
+            let mut text = format!("{}: Authentication status: {}\n", provider.as_str(), check.message);
+            let refreshed = post_login_refresh(runtime, policy, provider, &status, Some(&mut signals)).await;
+            match refreshed {
+                RefreshResult::Skipped => {}
+                RefreshResult::Refreshed(count) => {
+                    use std::fmt::Write;
+                    let _ = writeln!(text, "openai: Cached {count} available models from OpenAI.");
+                }
+                RefreshResult::Failed => {
+                    use std::fmt::Write;
+                    let _ = writeln!(
+                        text,
+                        "Warning: could not refresh the OpenAI model catalog automatically. Run 'ccport models --profile {} --refresh'.",
+                        policy.name.as_str()
+                    );
+                }
+            }
             let exit = checks_exit(std::slice::from_ref(&check));
             return Ok(Response::display(false, json!({"schema_version": 1, "provider": provider.as_str(), "code": check.code, "status": check.status}), text, exit));
         }
@@ -757,6 +773,51 @@ pub(crate) async fn login(
         ));
     }
     Err(auth_interrupted(signal))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RefreshResult {
+    Skipped,
+    Refreshed(usize),
+    Failed,
+}
+
+async fn post_login_refresh(
+    runtime: &impl LocalRuntime,
+    policy: &ProfileRoutingPolicy,
+    provider: ProviderId,
+    status: &CredentialStatus,
+    signals: Option<&mut crate::launch::supervise::Signals>,
+) -> RefreshResult {
+    if provider != ProviderId::OpenAi || status.state != CredentialState::Usable {
+        return RefreshResult::Skipped;
+    }
+    let options = ResolveOptions {
+        routing: policy.clone(),
+    };
+    let refresh = runtime.refresh_catalog(&options);
+    let outcome = match signals {
+        Some(signals) => tokio::select! {
+            biased;
+            _ = signals.next() => return RefreshResult::Failed,
+            result = refresh => result,
+        },
+        None => refresh.await,
+    };
+    match outcome {
+        Ok(snapshot) => {
+            let count = snapshot
+                .entries()
+                .iter()
+                .filter(|entry| {
+                    entry.provider == ProviderId::OpenAi
+                        && entry.visibility == ModelVisibility::Listed
+                })
+                .count();
+            RefreshResult::Refreshed(count)
+        }
+        Err(_) => RefreshResult::Failed,
+    }
 }
 
 pub(crate) async fn logout(
@@ -842,5 +903,164 @@ mod tests {
             assert!(parse_glm_key_line(invalid).is_err());
         }
         assert!(parse_glm_key_line(&vec![b'x'; MAX_GLM_KEY_BYTES + 1]).is_err());
+    }
+
+    #[tokio::test]
+    async fn post_login_refresh_runs_only_for_usable_openai_and_is_best_effort() {
+        use ccport_proxy::{
+            CatalogSnapshot, CredentialProfileId, DiagnosticReport, Freshness, LogoutOptions,
+            LogoutOutcome, ModelAvailability, ModelCapabilities, ModelEntry, ModelLane,
+            ModelSource, OwnedBackend, ProbeReport, ProbeRequest, PublicModelId, RoutingMode,
+        };
+        use std::{
+            collections::BTreeMap,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        struct FakeRuntime {
+            refreshes: AtomicUsize,
+            fail_refresh: bool,
+            models: Vec<ModelEntry>,
+        }
+        impl LocalRuntime for FakeRuntime {
+            async fn catalog(
+                &self,
+                _: &ResolveOptions,
+            ) -> std::result::Result<Arc<CatalogSnapshot>, ProxyError> {
+                unreachable!()
+            }
+            async fn refresh_catalog(
+                &self,
+                _: &ResolveOptions,
+            ) -> std::result::Result<Arc<CatalogSnapshot>, ProxyError> {
+                self.refreshes.fetch_add(1, Ordering::SeqCst);
+                if self.fail_refresh {
+                    return Err(ProxyError::ServerFailure);
+                }
+                Ok(Arc::new(
+                    CatalogSnapshot::new(1, self.models.clone(), BTreeMap::new()).unwrap(),
+                ))
+            }
+            async fn probe(&self, _: ProbeRequest) -> std::result::Result<ProbeReport, ProxyError> {
+                unreachable!()
+            }
+            async fn auth_status(
+                &self,
+                _: &CredentialProfileId,
+            ) -> std::result::Result<CredentialStatus, ProxyError> {
+                unreachable!()
+            }
+            async fn auth_login(
+                &self,
+                _: &CredentialProfileId,
+                _: AuthAction,
+                _: Arc<dyn AuthObserver>,
+                _: ShutdownSignal,
+            ) -> std::result::Result<CredentialStatus, ProxyError> {
+                unreachable!()
+            }
+            async fn auth_logout(
+                &self,
+                _: &CredentialProfileId,
+                _: LogoutOptions,
+            ) -> std::result::Result<LogoutOutcome, ProxyError> {
+                unreachable!()
+            }
+            async fn diagnose(
+                &self,
+                _: &ProfileRoutingPolicy,
+            ) -> std::result::Result<DiagnosticReport, ProxyError> {
+                unreachable!()
+            }
+        }
+
+        let cred_id = CredentialProfileId::new("openai").unwrap();
+        let policy = ProfileRoutingPolicy {
+            name: "openai".parse().unwrap(),
+            mode: RoutingMode::Single(ProviderId::OpenAi),
+            allowed: [ProviderId::OpenAi].into(),
+            bindings: [(ProviderId::OpenAi, cred_id.clone())].into(),
+            aliases: BTreeMap::new(),
+            reasoning: ccport_proxy::ReasoningPortability::Off,
+            images: ccport_proxy::ImagePruning::Off,
+        };
+        let make_status = |state| CredentialStatus {
+            profile: cred_id.clone(),
+            provider: ProviderId::OpenAi,
+            mode: CredentialMode::Owned(OwnedBackend::File),
+            state,
+            expires_at: None,
+            code: None,
+            client_registered: Some(true),
+            granted_scopes_present: Some(true),
+            chatgpt_tokens_use_direct: Some(state == CredentialState::Usable),
+            resource_invoke_granted: Some(state == CredentialState::Usable),
+            last_observed_at: None,
+        };
+        let entry = ModelEntry {
+            public_id: PublicModelId::new("openai:gpt-6.2-sol").unwrap(),
+            provider: ProviderId::OpenAi,
+            upstream_id: "gpt-6.2-sol".into(),
+            credential_profile: cred_id.clone(),
+            lane: ModelLane::OpenAiResponses,
+            service_tier: None,
+            capabilities: ModelCapabilities::default(),
+            availability: ModelAvailability::Ready,
+            source: ModelSource::OpenAiCache,
+            freshness: Freshness::BuiltIn,
+            visibility: ModelVisibility::Listed,
+        };
+
+        let ok_runtime = FakeRuntime {
+            refreshes: AtomicUsize::new(0),
+            fail_refresh: false,
+            models: vec![entry],
+        };
+        // Non-usable status (e.g. missing direct scope) must NOT call refresh_catalog.
+        assert_eq!(
+            post_login_refresh(
+                &ok_runtime,
+                &policy,
+                ProviderId::OpenAi,
+                &make_status(CredentialState::Unavailable),
+                None,
+            )
+            .await,
+            RefreshResult::Skipped
+        );
+        assert_eq!(ok_runtime.refreshes.load(Ordering::SeqCst), 0);
+
+        // Usable OpenAI login refreshes and reports listed model count.
+        assert_eq!(
+            post_login_refresh(
+                &ok_runtime,
+                &policy,
+                ProviderId::OpenAi,
+                &make_status(CredentialState::Usable),
+                None,
+            )
+            .await,
+            RefreshResult::Refreshed(1)
+        );
+        assert_eq!(ok_runtime.refreshes.load(Ordering::SeqCst), 1);
+
+        // Transient refresh failure degrades to Failed without failing login.
+        let failing_runtime = FakeRuntime {
+            refreshes: AtomicUsize::new(0),
+            fail_refresh: true,
+            models: vec![],
+        };
+        assert_eq!(
+            post_login_refresh(
+                &failing_runtime,
+                &policy,
+                ProviderId::OpenAi,
+                &make_status(CredentialState::Usable),
+                None,
+            )
+            .await,
+            RefreshResult::Failed
+        );
+        assert_eq!(failing_runtime.refreshes.load(Ordering::SeqCst), 1);
     }
 }

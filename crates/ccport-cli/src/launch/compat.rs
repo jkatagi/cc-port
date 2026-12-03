@@ -46,10 +46,22 @@ pub(crate) fn resolve(
             ));
         }
         let entry = catalog.resolve(id).map_err(|_| {
-            CliError::invalid(
-                "unknown_model",
-                "The selected slot’s model is not in the local catalog",
-            )
+            let has_openai_models = catalog.entries().iter().any(|entry| {
+                entry.provider == ccport_proxy::ProviderId::OpenAi
+                    && entry.visibility == ModelVisibility::Listed
+                    && usable(entry)
+            });
+            if id.starts_with("openai:") && !has_openai_models {
+                CliError::invalid(
+                    "no_openai_models",
+                    "No cached OpenAI models are available. Sign in with ChatGPT or run 'ccport models --refresh'",
+                )
+            } else {
+                CliError::invalid(
+                    "unknown_model",
+                    "The selected slot’s model is not in the local catalog",
+                )
+            }
         })?;
         if !usable(entry) {
             return Err(CliError::invalid(
