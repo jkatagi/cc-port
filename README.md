@@ -167,6 +167,8 @@ haiku = 'glm:glm-5.4'
 
 `CCPORT_DEFAULT_FABLE_MODEL`, `CCPORT_DEFAULT_OPUS_MODEL`, `CCPORT_DEFAULT_SONNET_MODEL`, and `CCPORT_DEFAULT_HAIKU_MODEL` take precedence over the corresponding TOML settings. If neither is set, `fable` / `opus` use `main`, `sonnet` uses `subagent` (`main` when `inherit` is set), and `haiku` uses `small`. Check model IDs with `ccport models --profile mixed`. Unknown IDs and providers not allowed for the profile cause a startup error.
 
+Each cached OpenAI model also appears as `openai:<slug>-fast`. It calls the same upstream model and adds `service_tier = "priority"` to the Responses request, for example `sonnet = 'openai:gpt-6-luna-fast'`. A slug the server lists itself (including one already ending in `-fast`) keeps its server meaning and gets no variant. Whether the Sign in with ChatGPT route accepts the priority tier, and how it counts against plan usage, is unverified; check the [Usage page](https://chatgpt.com/settings/usage).
+
 ### Optional delegation policy
 
 Set `agent_delegation_policy = true` under `[sharing]` to register `PreToolUse` and `ConfigChange` hooks. Set `CCPORT_DELEGATION_AGENTS` at startup to a comma-separated list to allow only top-level delegations to the named agents. An empty list denies delegation. Calls whose nesting depth cannot be determined and configuration changes during a session are also denied. This does not grant permissions to Claude Code itself.

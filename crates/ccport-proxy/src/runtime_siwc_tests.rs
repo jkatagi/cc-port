@@ -172,6 +172,14 @@ async fn managed_launch_lists_models_in_server_order_and_rejects_old_ingress_rou
         snapshot.display_name(&snapshot.entries()[0].public_id),
         Some("Preferred fixture")
     );
+    let fast = snapshot.resolve("openai:gpt-fixture-z-fast").unwrap();
+    assert_eq!(fast.upstream_id, "gpt-fixture-z");
+    assert_eq!(fast.service_tier, Some(crate::ServiceTier::Priority));
+    assert_eq!(
+        snapshot.display_name(&fast.public_id),
+        Some("Preferred fixture (fast)")
+    );
+    assert_eq!(snapshot.entries()[0].service_tier, None);
     let client = http();
     let url = format!("http://{}", proxy.addr());
     for (query, model) in [
@@ -336,7 +344,20 @@ async fn refresh_is_single_flight_across_runtimes_and_logout_invalidates_enrollm
     let (first, second) = tokio::join!(a.refresh_catalog(&options), b.refresh_catalog(&options));
     for result in [first, second] {
         let catalog = result.unwrap();
-        assert_eq!(catalog.entries().len(), 2);
+        let ids: Vec<_> = catalog
+            .entries()
+            .iter()
+            .map(|entry| entry.public_id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "openai:gpt-fixture-z",
+                "openai:gpt-fixture-a",
+                "openai:gpt-fixture-z-fast",
+                "openai:gpt-fixture-a-fast",
+            ]
+        );
         assert_eq!(
             catalog.display_name(&catalog.entries()[0].public_id),
             Some("Server first")

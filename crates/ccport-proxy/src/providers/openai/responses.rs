@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
-    ModelEntry, ProxyError, SecretString,
+    ModelEntry, ProxyError, SecretString, ServiceTier,
     compat::{
         errors::{ProviderFailure, SiwcFailure},
         request_checks::RequestChecks,
@@ -147,6 +147,8 @@ struct ResponsesRequest {
     instructions: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<ToolChoice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service_tier: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -376,9 +378,20 @@ fn build_request(body: &Value, model: &ModelEntry) -> Result<BuiltRequest, Provi
             input,
             instructions: instructions.filter(|s| !s.is_empty()),
             tool_choice,
+            service_tier: wire_service_tier(model.service_tier),
         },
         want_stream,
     })
+}
+
+/// The Responses API `service_tier` for a catalog entry. A standard entry omits the
+/// field so the account default applies.
+fn wire_service_tier(tier: Option<ServiceTier>) -> Option<&'static str> {
+    match tier? {
+        ServiceTier::Standard => None,
+        ServiceTier::Priority => Some("priority"),
+        ServiceTier::Ultrafast => Some("ultrafast"),
+    }
 }
 
 fn required<'a>(value: &'a Value, field: &str) -> Result<&'a str, ProviderFailure> {
@@ -1041,7 +1054,22 @@ mod tests {
         assert_eq!(wire["instructions"], "be useful");
         assert!(wire.get("max_output_tokens").is_none());
         assert!(wire.get("thinking").is_none());
+        assert!(wire.get("service_tier").is_none());
         assert_eq!(wire["input"][0]["tools"][0]["type"], "function");
+    }
+
+    #[test]
+    fn fast_entry_requests_priority_tier_for_the_same_upstream_model() {
+        let mut entry = test_model();
+        entry.public_id = crate::PublicModelId::new("openai:fixture-fast").unwrap();
+        entry.service_tier = Some(ServiceTier::Priority);
+        let body = json!({"messages":[{"role":"user","content":"hello"}]});
+        let wire = serde_json::to_value(build_request(&body, &entry).unwrap().request).unwrap();
+        assert_eq!(wire["model"], "fixture");
+        assert_eq!(wire["service_tier"], "priority");
+        entry.service_tier = Some(ServiceTier::Standard);
+        let wire = serde_json::to_value(build_request(&body, &entry).unwrap().request).unwrap();
+        assert!(wire.get("service_tier").is_none());
     }
 
     #[test]

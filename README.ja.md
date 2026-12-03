@@ -165,6 +165,8 @@ haiku = 'glm:glm-5.4'
 
 `CCPORT_DEFAULT_FABLE_MODEL`・`CCPORT_DEFAULT_OPUS_MODEL`・`CCPORT_DEFAULT_SONNET_MODEL`・`CCPORT_DEFAULT_HAIKU_MODEL` は対応する TOML 設定より優先します。どちらも指定しなければ、`fable` / `opus` は `main`、`sonnet` は `subagent`（`inherit` なら `main`）、`haiku` は `small` を使います。モデル ID は `ccport models --profile mixed` で確認できます。未知の ID や、そのプロファイルで許可していないプロバイダーは起動時にエラーになります。
 
+キャッシュ済みの各 OpenAI モデルは `openai:<slug>-fast` としても表示されます。同じ上流モデルを呼び、Responses リクエストに `service_tier = "priority"` を付けます（例：`sonnet = 'openai:gpt-6-luna-fast'`）。サーバー自身が一覧に載せる slug（すでに `-fast` で終わるものを含む）はサーバー側の意味のまま扱い、派生させません。Sign in with ChatGPT の経路が priority tier を受け付けるか、プランの利用量にどう計上されるかは未検証です。[Usage ページ](https://chatgpt.com/settings/usage)で確認してください。
+
 ### 委譲ポリシー（任意）
 
 `[sharing]` の `agent_delegation_policy = true` で `PreToolUse` と `ConfigChange` のフックを登録します。起動時に `CCPORT_DELEGATION_AGENTS` をカンマ区切りで設定すると、列挙した agent への最上位からの委譲だけを許可します。一覧が空の場合は委譲を拒否し、ネスト深度を確認できない呼び出しやセッション中の設定変更も拒否します。Claude Code 自体の権限を付与する機能ではありません。

@@ -3,12 +3,18 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use crate::providers::{glm, openai::storage::PersistedModels};
+use crate::providers::{
+    glm,
+    openai::storage::{CachedModel, PersistedModels},
+};
 use crate::{
     CatalogSnapshot, CredentialProfileId, Freshness, ModelAvailability, ModelCapabilities,
     ModelEntry, ModelLane, ModelSource, ModelVisibility, ProfileRoutingPolicy, ProviderId,
-    ProxyError, PublicModelId,
+    ProxyError, PublicModelId, ServiceTier,
 };
+
+/// Local suffix for an OpenAI model served with the `priority` service tier.
+const FAST_SUFFIX: &str = "-fast";
 
 pub(crate) const CLAUDE_MODELS: &[&str] = &[
     "claude-fable-5-1",
@@ -38,15 +44,15 @@ pub(crate) fn build(
                     } else {
                         Freshness::Fresh { age }
                     };
-                    for row in &cache.models {
-                        let id = PublicModelId::new(format!("openai:{}", row.slug))?;
+                    for (slug, row, tier) in openai_rows(cache) {
+                        let id = PublicModelId::new(format!("openai:{slug}"))?;
                         entries.push(ModelEntry {
                             public_id: id,
                             provider,
                             upstream_id: row.slug.clone(),
                             credential_profile: profile.clone(),
                             lane: ModelLane::OpenAiResponses,
-                            service_tier: None,
+                            service_tier: tier,
                             capabilities: ModelCapabilities::default(),
                             availability: status,
                             source: ModelSource::OpenAiCache,
@@ -80,19 +86,40 @@ pub(crate) fn build(
     });
     let mut snapshot = CatalogSnapshot::new(0, entries, aliases)?;
     if let Some((binding, cache)) = openai {
-        let names = cache
-            .models
-            .iter()
-            .map(|row| {
-                Ok((
-                    PublicModelId::new(format!("openai:{}", row.slug))?,
-                    row.display_name.clone(),
-                ))
+        let names = openai_rows(cache)
+            .into_iter()
+            .map(|(slug, row, tier)| {
+                let name = match tier {
+                    Some(ServiceTier::Priority) => format!("{} (fast)", row.display_name),
+                    _ => row.display_name.clone(),
+                };
+                Ok((PublicModelId::new(format!("openai:{slug}"))?, name))
             })
             .collect::<Result<_, ProxyError>>()?;
         snapshot.set_openai_models(binding.clone(), names);
     }
     Ok(snapshot)
+}
+
+/// Cached OpenAI models in server order, followed by a `-fast` variant of each that
+/// requests the `priority` service tier for the same upstream model. Variants come
+/// last so `auto` keeps choosing the server's preferred standard model. A slug the
+/// server lists itself keeps its meaning: no variant shadows it or is derived from it.
+fn openai_rows(cache: &PersistedModels) -> Vec<(String, &CachedModel, Option<ServiceTier>)> {
+    let listed: BTreeSet<&str> = cache.models.iter().map(|row| row.slug.as_str()).collect();
+    let fast = cache.models.iter().filter_map(|row| {
+        let slug = format!("{}{FAST_SUFFIX}", row.slug);
+        (!row.slug.ends_with(FAST_SUFFIX)
+            && !listed.contains(slug.as_str())
+            && crate::ids::model_slug(&slug))
+        .then_some((slug, row, Some(ServiceTier::Priority)))
+    });
+    cache
+        .models
+        .iter()
+        .map(|row| (row.slug.clone(), row, None))
+        .chain(fast)
+        .collect()
 }
 
 fn add_alias(
@@ -159,4 +186,48 @@ fn claude_entries(
         visibility: ModelVisibility::Listed,
     }));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::SystemTime;
+
+    use super::*;
+
+    fn cache(slugs: &[&str]) -> PersistedModels {
+        PersistedModels {
+            client_id: "fixture".into(),
+            sub_digest: "fixture".into(),
+            registration_generation: "fixture".into(),
+            models: slugs
+                .iter()
+                .map(|slug| CachedModel {
+                    slug: (*slug).into(),
+                    display_name: (*slug).into(),
+                })
+                .collect(),
+            observed_at: SystemTime::now(),
+        }
+    }
+
+    #[test]
+    fn fast_variants_follow_server_rows_and_never_shadow_a_listed_slug() {
+        let cache = cache(&["gpt-b", "gpt-a", "gpt-a-fast", &"x".repeat(128)]);
+        let rows: Vec<_> = openai_rows(&cache)
+            .into_iter()
+            .map(|(slug, row, tier)| (slug, row.slug.clone(), tier))
+            .collect();
+        let long = "x".repeat(128);
+        let fast = Some(ServiceTier::Priority);
+        assert_eq!(
+            rows,
+            [
+                ("gpt-b".into(), "gpt-b".into(), None),
+                ("gpt-a".into(), "gpt-a".into(), None),
+                ("gpt-a-fast".into(), "gpt-a-fast".into(), None),
+                (long.clone(), long, None),
+                ("gpt-b-fast".into(), "gpt-b".into(), fast),
+            ]
+        );
+    }
 }
